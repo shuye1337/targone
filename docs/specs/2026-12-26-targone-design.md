@@ -43,9 +43,9 @@
 | 维度 | 实测结果 | 对设计的影响 |
 | --- | --- | --- |
 | 逻辑总大小 vs 唯一占用（重编前） | 逻辑 **26.05 GB**（38,598 文件），唯一占用 **21.79 GB** | Cargo 已自动硬链接 10,815 个文件（省 4.26 GB）；统计必须按 `FileId` 去重，区分逻辑大小、唯一大小与真实磁盘占用。 |
-| `target/` 内未硬链接的完全重复文件（>= 256 KiB） | 仅 **23 组 / 200.76 MB（< 1%）**（主要是 `WebView2LoaderStatic.lib` 与 `cranelift` 生成 `.rs`） | `dedup` 收益极低且共享可变 inode 存在风险，因此保留实现但**默认关闭**（显式开启）。 |
+| `target/` 内未硬链接的完全重复文件（>= 256 KiB） | 仅 **23 组 / 200.76 MB（< 1%）**：其中 `WebView2LoaderStatic.lib` 三架构跨 `debug`/`release` 共 **120.04 MB**（`mtime` 均为 `2006-07-24T01:21:28Z` 且 0 处 `.d` 引用；清理旧 `1.95.0` 后仅剩 ~30 MB）；`cranelift` 生成的 `.rs`（`assembler.rs`/`isle_opt.rs`/`isle_x64.rs`）**`mtime` 均不同且命中 11 处 `.d` 引用** | 严格 `strict_mtime` + `.d` 排除会自动跳过 `cranelift` 生成文件，而 `WebView2LoaderStatic.lib` 在 GC 后仅剩 ~30 MB，证实 `dedup` 保留实现但**默认关闭**合理。 |
 | Rust `1.100+` 布局变更 | `rustc 1.101.0` 默认使用 **v2 布局**：`target/<profile>/build/<pkg>/<unit-id>/{fingerprint,out,run}/` | v2 单元高度自包含，原子删除单个 `<unit-id>` 目录即可清除全部关联产物；同时支持清理 `1.95.0` 遗留的 v1 布局。 |
-| Cargo `1.101.0` 锁文件拆分 | `debug/` 同时存在 `.cargo-lock`（mtime `2026-09-05`，1.95.0）、`.cargo-build-lock` 与 `.cargo-artifact-lock`（mtime `2026-12-26`，1.101.0） | 加锁协议必须同时尝试锁定全部三个锁文件，不能只锁 `.cargo-lock`。 |
+| Cargo `1.101.0` 锁文件实测（`LockFileEx`） | `debug/` 下 `.cargo-artifact-lock`、`.cargo-build-lock`、`.cargo-lock` 三个文件在 `cargo build` 运行期间**全部返回 `err=33`（`ERROR_LOCK_VIOLATION`）**（`len=1` 与 `len=MAX` 均被锁），Cargo 退出后全部立刻解锁。注：`.cargo-lock` 的旧 `mtime` 仅因 Cargo 打开既有空文件未改写时间戳。 | 按固定字典序打开并 `File::try_lock()` 锁定全部三个锁文件与 Cargo 1.95/1.101 并发语义完全对齐。 |
 | 单次 `1.101.0` 全新 `debug` 构建体积 | 约 **2.38 GB**（`build/` 2,189 MB、`incremental/` 194 MB、顶层硬链接 263 MB）；其余 ~20 GB 为旧版本与旧配置残留 | `clean` 挡通过 GC 与孤儿清理回收最大头；`slim` 挡通过 WOF 透明压缩进一步压低活跃产物。 |
 | 顶层孤儿产物 | [src-tauri/Cargo.toml](file:///D:/project/Rust/AnyEasier/src-tauri/Cargo.toml#L9-L13) 将 `crate-type` 改为 `["rlib"]` 后，旧 `debug/anyeasier_lib.lib`（2.33 GB）与 `.pdb`（287 MB）仍残留 | `gc` 必须包含顶层孤儿产物检测。 |
 | `incremental/` 膨胀 | 原目录 **3.91 GB**，含过期 hash 目录及同目录下多个 `s-*` session（如两个各 93.2 MB 的 session） | `incremental` 裁剪是独立且高收益的 `clean` 步骤。 |
