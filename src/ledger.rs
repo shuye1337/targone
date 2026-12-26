@@ -183,8 +183,7 @@ pub fn parse_rustc_vv(stdout: &str) -> String {
     }
 }
 
-fn normalize_for_cmp(p: &Path) -> String {
-    let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+fn normalize_path_str(p: &Path) -> String {
     let s = p.to_string_lossy();
     #[cfg(windows)]
     {
@@ -197,12 +196,23 @@ fn normalize_for_cmp(p: &Path) -> String {
     }
 }
 
+fn normalize_for_cmp(p: &Path) -> String {
+    let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    normalize_path_str(&p)
+}
+
 pub fn is_likely_rustup_proxy(rustc: &Path, cargo_home: Option<&Path>) -> bool {
     let Some(home) = cargo_home else {
-        return false;
+        return true;
     };
-    let bin_dir = normalize_for_cmp(&home.join("bin"));
-    let rustc_norm = normalize_for_cmp(rustc);
+    let Ok(bin_canon) = std::fs::canonicalize(home.join("bin")) else {
+        return true;
+    };
+    let Ok(rustc_canon) = std::fs::canonicalize(rustc) else {
+        return true;
+    };
+    let bin_dir = normalize_path_str(&bin_canon);
+    let rustc_norm = normalize_path_str(&rustc_canon);
     Path::new(&rustc_norm).starts_with(Path::new(&bin_dir))
 }
 
@@ -349,10 +359,38 @@ mod tests {
     fn proxy_detection_ignores_bin_prefix_sibling() {
         let tmp = tempfile::tempdir().unwrap();
         let cargo_home = tmp.path().join(".cargo");
+        let bin_dir = cargo_home.join("bin");
         let sibling = cargo_home.join("bin2").join("rustc.exe");
+        std::fs::create_dir_all(&bin_dir).unwrap();
         std::fs::create_dir_all(sibling.parent().unwrap()).unwrap();
         std::fs::write(&sibling, b"").unwrap();
         assert!(!is_likely_rustup_proxy(&sibling, Some(&cargo_home)));
+    }
+
+    #[test]
+    fn proxy_detection_fails_closed_when_unconfirmable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cargo_home = tmp.path().join(".cargo");
+        let real = tmp
+            .path()
+            .join(".rustup")
+            .join("toolchains")
+            .join("stable")
+            .join("bin")
+            .join("rustc.exe");
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::write(&real, b"").unwrap();
+
+        // CARGO_HOME unknown -> fail closed
+        assert!(is_likely_rustup_proxy(&real, None));
+        // CARGO_HOME/bin does not exist (canonicalize fails) -> fail closed
+        assert!(is_likely_rustup_proxy(&real, Some(&cargo_home)));
+        // Create CARGO_HOME/bin, then check non-existent rustc path -> fail closed
+        std::fs::create_dir_all(cargo_home.join("bin")).unwrap();
+        let missing = tmp.path().join("missing-rustc.exe");
+        assert!(is_likely_rustup_proxy(&missing, Some(&cargo_home)));
+        // Once both exist and rustc is outside CARGO_HOME/bin -> confirmed non-proxy
+        assert!(!is_likely_rustup_proxy(&real, Some(&cargo_home)));
     }
 
     #[test]
