@@ -26,7 +26,8 @@ const CARGO_MARKERS: [&str; 7] = [
 pub const TOP_LEVEL_ARTIFACT_EXTS: [&str; 9] = [
     "exe", "dll", "lib", "pdb", "rlib", "d", "exp", "so", "dylib",
 ];
-const STRIP_LIB_PREFIX_EXTS: [&str; 4] = ["rlib", "a", "so", "dylib"];
+// Note: `.a` is intentionally excluded from TOP_LEVEL_ARTIFACT_EXTS (§4.4), so it is not listed here.
+const STRIP_LIB_PREFIX_EXTS: [&str; 3] = ["rlib", "so", "dylib"];
 const FP_TARGET_PREFIXES: [&str; 7] = [
     "lib-",
     "bin-",
@@ -413,8 +414,12 @@ fn scan_incremental(profile_dir: &Path, probe: &dyn FsProbe) -> Vec<IncCrateDir>
     out
 }
 
+fn out_max_mtime(u: &V2Unit) -> Option<SystemTime> {
+    u.out_file_ids.iter().filter_map(|(_, _, m)| *m).max()
+}
+
 pub fn build_target_latest_ts(v2_units: &[V2Unit]) -> HashMap<String, SystemTime> {
-    // Active rustc group = group with max invoked_mtime
+    // Active rustc group = group with max invoked_mtime (fallback: max mtime of out/ files).
     let mut group_max: HashMap<u64, SystemTime> = HashMap::new();
     for u in v2_units {
         if let UnitParseState::Parsed {
@@ -422,7 +427,7 @@ pub fn build_target_latest_ts(v2_units: &[V2Unit]) -> HashMap<String, SystemTime
             invoked_mtime,
         } = u.state
         {
-            let ts = invoked_mtime.or(u.latest_mtime);
+            let ts = invoked_mtime.or_else(|| out_max_mtime(u));
             if let Some(t) = ts {
                 group_max
                     .entry(rustc_hash)
@@ -450,8 +455,10 @@ pub fn build_target_latest_ts(v2_units: &[V2Unit]) -> HashMap<String, SystemTime
             continue;
         }
         let ts = match &u.state {
-            UnitParseState::Parsed { invoked_mtime, .. } => invoked_mtime.or(u.latest_mtime),
-            UnitParseState::Unparsed => u.latest_mtime,
+            UnitParseState::Parsed { invoked_mtime, .. } => {
+                invoked_mtime.or_else(|| out_max_mtime(u))
+            }
+            UnitParseState::Unparsed => out_max_mtime(u),
         };
         let Some(t) = ts else { continue };
         for key in &u.target_names {
@@ -747,5 +754,35 @@ mod tests {
         let part = inc.sessions.iter().find(|s| s.path == partial_s).unwrap();
         assert!(!part.finalized);
         assert!(part.lock_path.is_none());
+    }
+
+    #[test]
+    fn build_target_latest_ts_falls_back_to_out_mtime_not_unit_dir_latest_mtime() {
+        let out_t1 = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100);
+        let out_t2 = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(200);
+        let newer_fp_mtime = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(999);
+
+        let unit = V2Unit {
+            profile_id: "debug".to_string(),
+            pkg_name: "demo".to_string(),
+            unit_id: "0123456789abcdef".to_string(),
+            unit_dir: PathBuf::from("debug/build/demo/0123456789abcdef"),
+            has_run_dir: false,
+            target_names: vec!["demo".to_string()],
+            latest_mtime: Some(newer_fp_mtime),
+            state: UnitParseState::Parsed {
+                rustc_hash: 7,
+                invoked_mtime: None,
+            },
+            estimated_bytes: 0,
+            out_file_ids: vec![
+                ("a.rlib".to_string(), FileId { volume: 1, index: 1 }, Some(out_t1)),
+                ("b.rlib".to_string(), FileId { volume: 1, index: 2 }, Some(out_t2)),
+                ("c.rlib".to_string(), FileId { volume: 1, index: 3 }, None),
+            ],
+        };
+
+        let map = build_target_latest_ts(&[unit]);
+        assert_eq!(map.get("demo").copied(), Some(out_t2));
     }
 }
