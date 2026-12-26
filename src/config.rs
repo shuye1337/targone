@@ -19,6 +19,8 @@ pub enum ConfigError {
     },
     #[error("could not determine Cargo target directory (pass --target-dir or run inside a Cargo project)")]
     TargetDirNotFound,
+    #[error("invalid config value: {0}")]
+    InvalidValue(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -246,7 +248,7 @@ impl Config {
                 self.gc.clean_orphans = v;
             }
             if let Some(v) = gc.max_idle_days {
-                self.gc.max_idle_days = Some(v);
+                self.gc.max_idle_days = (v > 0).then_some(v);
             }
             if let Some(v) = gc.keep_packages {
                 self.gc.keep_packages = v;
@@ -316,59 +318,98 @@ pub struct LoadedConfig {
     pub workspace_root: Option<PathBuf>,
 }
 
-pub fn global_config_path() -> Option<PathBuf> {
+fn global_config_path_from(
+    appdata: Option<&std::ffi::OsStr>,
+    xdg_config_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        std::env::var_os("APPDATA")
+        let _ = (xdg_config_home, home);
+        appdata
+            .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .map(|p| p.join("targone").join("config.toml"))
     }
     #[cfg(not(windows))]
     {
-        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
-            Some(PathBuf::from(xdg).join("targone").join("config.toml"))
-        } else {
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .map(|p| p.join(".config").join("targone").join("config.toml"))
+        let _ = appdata;
+        if let Some(xdg) = xdg_config_home.filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(xdg);
+            if p.is_absolute() {
+                return Some(p.join("targone").join("config.toml"));
+            }
         }
+        home.filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .map(|p| p.join(".config").join("targone").join("config.toml"))
     }
 }
 
-/// Finds nearest Cargo workspace root (containing `[workspace]`), else topmost `Cargo.toml`
-/// in the contiguous ancestor chain from `start`.
+pub fn global_config_path() -> Option<PathBuf> {
+    global_config_path_from(
+        std::env::var_os("APPDATA").as_deref(),
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+/// Finds nearest Cargo workspace root (containing a `[workspace]` table), else nearest
+/// `Cargo.toml` in the ancestor chain from `start`.
 pub fn find_workspace_root(start: &Path) -> Option<PathBuf> {
     let mut cur = if start.is_file() {
         start.parent()?
     } else {
         start
     };
-    let mut topmost_manifest: Option<PathBuf> = None;
+    let mut nearest_manifest: Option<PathBuf> = None;
     loop {
         let manifest = cur.join("Cargo.toml");
         if manifest.is_file() {
             if let Ok(content) = std::fs::read_to_string(&manifest) {
                 if let Ok(val) = toml::from_str::<toml::Value>(&content) {
-                    if val.get("workspace").is_some() {
+                    if val.get("workspace").is_some_and(toml::Value::is_table) {
                         return Some(cur.to_path_buf());
                     }
                 }
             }
-            topmost_manifest = Some(cur.to_path_buf());
+            if nearest_manifest.is_none() {
+                nearest_manifest = Some(cur.to_path_buf());
+            }
         }
         match cur.parent() {
             Some(parent) if parent != cur => cur = parent,
             _ => break,
         }
     }
-    topmost_manifest
+    nearest_manifest
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => out.push(comp.as_os_str()),
+            },
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 /// Finds project `targone.toml`: walks up from `cwd` when inside a Cargo project,
 /// otherwise falls back to walking up from `target_dir`'s parent.
 pub fn find_project_config(cwd: &Path, target_dir: Option<&Path>) -> Option<PathBuf> {
-    if let Some(ws_root) = find_workspace_root(cwd) {
-        let mut cur = cwd;
+    let start_dir = if cwd.is_file() { cwd.parent()? } else { cwd };
+    if let Some(ws_root) = find_workspace_root(start_dir) {
+        let mut cur = start_dir;
         loop {
             let candidate = cur.join("targone.toml");
             if candidate.is_file() {
@@ -385,8 +426,13 @@ pub fn find_project_config(cwd: &Path, target_dir: Option<&Path>) -> Option<Path
         return None;
     }
 
-    if let Some(td) = target_dir {
-        let mut cur = td.parent()?;
+    if let Some(td) = target_dir.filter(|p| !p.as_os_str().is_empty()) {
+        let resolved_td = normalize_lexical(&if td.is_absolute() {
+            td.to_path_buf()
+        } else {
+            start_dir.join(td)
+        });
+        let mut cur = resolved_td.parent()?;
         loop {
             let candidate = cur.join("targone.toml");
             if candidate.is_file() {
@@ -410,13 +456,16 @@ pub fn resolve_target_dir(
     workspace_root: Option<&Path>,
 ) -> Result<PathBuf, ConfigError> {
     if let Some(p) = explicit {
+        if p.as_os_str().is_empty() {
+            return Err(ConfigError::TargetDirNotFound);
+        }
         return Ok(if p.is_absolute() {
             p.to_path_buf()
         } else {
             cwd.join(p)
         });
     }
-    if let Some(env_p) = env_cargo_target_dir {
+    if let Some(env_p) = env_cargo_target_dir.filter(|p| !p.as_os_str().is_empty()) {
         return Ok(if env_p.is_absolute() {
             env_p.to_path_buf()
         } else {
@@ -469,6 +518,13 @@ pub fn load_config(
         cfg.merge_partial(read_partial(pp)?);
     }
 
+    if !cfg.auto.max_size_gb.is_finite() || cfg.auto.max_size_gb < 0.0 {
+        return Err(ConfigError::InvalidValue(format!(
+            "auto.max_size_gb must be a finite non-negative number, got {}",
+            cfg.auto.max_size_gb
+        )));
+    }
+
     Ok(LoadedConfig {
         config: cfg,
         global_path,
@@ -494,7 +550,7 @@ enabled = true
 stale_toolchain_grace_days = 7  # grace days for old rustc groups / legacy v1 / orphans
 clean_legacy_layout = true      # only applies when profile layout is Mixed (v2 exists)
 clean_orphans = true            # clean orphaned top-level artifacts
-# max_idle_days = 90            # unset by default: active rustc units kept indefinitely
+# max_idle_days = 90            # unset or 0: active rustc units kept indefinitely
 keep_packages = []              # package names never deleted
 
 [incremental]
@@ -594,5 +650,174 @@ mod tests {
         std::fs::write(&bad, "[gc]\nnonexistent = true\n").unwrap();
         let err = load_config(tmp.path(), Some(&bad), None, None).unwrap_err();
         assert!(matches!(err, ConfigError::Parse { .. }));
+    }
+
+    #[test]
+    fn resolve_target_dir_precedence_and_empty_values() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let member = ws.join("crate_a");
+        let explicit = tmp.path().join("explicit-target");
+        std::fs::create_dir_all(&member).unwrap();
+
+        // Explicit takes precedence over env and workspace root.
+        let r = resolve_target_dir(
+            Some(&explicit),
+            &member,
+            Some(Path::new("env-target")),
+            Some(&ws),
+        )
+        .unwrap();
+        assert_eq!(r, explicit);
+
+        // Empty explicit returns TargetDirNotFound.
+        let err = resolve_target_dir(Some(Path::new("")), &member, None, Some(&ws)).unwrap_err();
+        assert!(matches!(err, ConfigError::TargetDirNotFound));
+
+        // Empty CARGO_TARGET_DIR is ignored and falls back to workspace root.
+        let r = resolve_target_dir(None, &member, Some(Path::new("")), Some(&ws)).unwrap();
+        assert_eq!(r, ws.join("target"));
+
+        // Neither explicit, env, nor workspace root returns TargetDirNotFound.
+        let err = resolve_target_dir(None, &member, Some(Path::new("")), None).unwrap_err();
+        assert!(matches!(err, ConfigError::TargetDirNotFound));
+    }
+
+    #[test]
+    fn find_project_config_fallback_with_relative_target_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        let sub = proj.join("sub");
+        let target = proj.join("custom-target");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(proj.join("targone.toml"), "[gc]\nclean_orphans = false\n").unwrap();
+        let marker = sub.join("file.txt");
+        std::fs::write(&marker, "x").unwrap();
+
+        // Outside any Cargo project, relative target_dir resolves against cwd.
+        let found = find_project_config(&sub, Some(Path::new("../custom-target")));
+        assert_eq!(found.as_deref(), Some(proj.join("targone.toml").as_path()));
+
+        // File cwd is normalized to its parent directory.
+        let found_from_file = find_project_config(&marker, Some(Path::new("../custom-target")));
+        assert_eq!(
+            found_from_file.as_deref(),
+            Some(proj.join("targone.toml").as_path())
+        );
+    }
+
+    #[test]
+    fn find_workspace_root_nested_package_and_non_table_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outer = tmp.path().join("outer");
+        let inner = outer.join("inner");
+        let empty = tmp.path().join("empty");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::create_dir_all(&empty).unwrap();
+
+        // Absent returns None.
+        assert_eq!(find_workspace_root(&empty), None);
+
+        // Nested standalone [package] returns itself rather than outer standalone [package].
+        std::fs::write(
+            outer.join("Cargo.toml"),
+            "workspace = \"not-a-table\"\n[package]\nname = \"outer\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            inner.join("Cargo.toml"),
+            "[package]\nname = \"inner\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        assert_eq!(find_workspace_root(&inner).as_deref(), Some(inner.as_path()));
+
+        // When outer actually has a [workspace] table, it wins over inner [package].
+        std::fs::write(
+            outer.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"inner\"]\n",
+        )
+        .unwrap();
+        assert_eq!(find_workspace_root(&inner).as_deref(), Some(outer.as_path()));
+    }
+
+    #[test]
+    fn max_idle_days_zero_overrides_global_to_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let global = tmp.path().join("global.toml");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(&global, "[gc]\nmax_idle_days = 90\n").unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("targone.toml"), "[gc]\nmax_idle_days = 0\n").unwrap();
+
+        let loaded = load_config(&ws, None, None, Some(&global)).unwrap();
+        assert_eq!(loaded.config.gc.max_idle_days, None);
+    }
+
+    #[test]
+    fn invalid_auto_max_size_gb_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        for bad_val in ["-1.0", "nan", "inf"] {
+            let bad = tmp.path().join(format!("bad_{bad_val}.toml"));
+            std::fs::write(&bad, format!("[auto]\nmax_size_gb = {bad_val}\n")).unwrap();
+            let err = load_config(tmp.path(), Some(&bad), None, None).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::InvalidValue(_)),
+                "expected InvalidValue for {bad_val}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn global_config_path_from_filters_empty_and_relative_env_vars() {
+        use std::ffi::OsStr;
+
+        #[cfg(windows)]
+        {
+            assert_eq!(global_config_path_from(Some(OsStr::new("")), None, None), None);
+            assert_eq!(global_config_path_from(None, None, None), None);
+            let appdata = PathBuf::from(r"C:\Users\dev\AppData\Roaming");
+            assert_eq!(
+                global_config_path_from(Some(appdata.as_os_str()), None, None),
+                Some(appdata.join("targone").join("config.toml"))
+            );
+        }
+
+        #[cfg(not(windows))]
+        {
+            // Empty or relative XDG_CONFIG_HOME falls back to HOME.
+            assert_eq!(
+                global_config_path_from(None, Some(OsStr::new("")), Some(OsStr::new("/home/dev"))),
+                Some(PathBuf::from("/home/dev/.config/targone/config.toml"))
+            );
+            assert_eq!(
+                global_config_path_from(
+                    None,
+                    Some(OsStr::new("relative/xdg")),
+                    Some(OsStr::new("/home/dev"))
+                ),
+                Some(PathBuf::from("/home/dev/.config/targone/config.toml"))
+            );
+            // Absolute XDG_CONFIG_HOME wins.
+            assert_eq!(
+                global_config_path_from(
+                    None,
+                    Some(OsStr::new("/xdg")),
+                    Some(OsStr::new("/home/dev"))
+                ),
+                Some(PathBuf::from("/xdg/targone/config.toml"))
+            );
+            // Empty HOME returns None when XDG_CONFIG_HOME is unset/empty/relative.
+            assert_eq!(
+                global_config_path_from(None, Some(OsStr::new("relative")), Some(OsStr::new(""))),
+                None
+            );
+            assert_eq!(global_config_path_from(None, None, None), None);
+        }
     }
 }
