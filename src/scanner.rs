@@ -1,4 +1,4 @@
-use crate::model::{FileId, SizeSnapshot, TargetLayout};
+use crate::model::{FileId, FileMeta, SizeSnapshot, TargetLayout};
 use crate::platform::FsProbe;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -162,7 +162,10 @@ pub fn normalize_artifact_stem(path: &Path) -> Option<(String, String)> {
     }
     let stem = path.file_stem()?.to_string_lossy().replace('-', "_");
     let stripped = if STRIP_LIB_PREFIX_EXTS.contains(&ext.as_str()) {
-        stem.strip_prefix("lib").unwrap_or(&stem).to_string()
+        match stem.strip_prefix("lib") {
+            Some(rest) if !rest.is_empty() => rest.to_string(),
+            _ => stem,
+        }
     } else {
         stem
     };
@@ -220,7 +223,60 @@ pub fn discover_profile_dirs(target_dir: &Path) -> Vec<(String, PathBuf)> {
     out
 }
 
-fn dir_stats(dir: &Path, probe: &dyn FsProbe) -> (u64, Option<SystemTime>, Vec<FileId>) {
+#[derive(Default)]
+struct SnapshotCollector {
+    snapshot: SizeSnapshot,
+    seen_fids: HashSet<FileId>,
+    visited_paths: HashSet<PathBuf>,
+}
+
+impl SnapshotCollector {
+    fn stat_once(&mut self, path: &Path, probe: &dyn FsProbe) -> Option<FileMeta> {
+        if !self.visited_paths.insert(path.to_path_buf()) {
+            return None;
+        }
+        let meta = probe.file_meta(path).ok()?;
+        self.snapshot.file_count += 1;
+        self.snapshot.apparent_bytes = self
+            .snapshot
+            .apparent_bytes
+            .saturating_add(meta.logical_size);
+        if self.seen_fids.insert(meta.id) {
+            self.snapshot.unique_file_count += 1;
+            self.snapshot.unique_logical_bytes = self
+                .snapshot
+                .unique_logical_bytes
+                .saturating_add(meta.logical_size);
+            self.snapshot.allocated_bytes = self
+                .snapshot
+                .allocated_bytes
+                .saturating_add(meta.allocated_size);
+            if meta.wof_backed {
+                self.snapshot.compressed_file_count += 1;
+            }
+        }
+        Some(meta)
+    }
+
+    fn walk_remaining(&mut self, root: &Path, probe: &dyn FsProbe) {
+        for entry in WalkDir::new(root)
+            .follow_links(false)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let _ = self.stat_once(entry.path(), probe);
+        }
+    }
+}
+
+fn dir_stats(
+    dir: &Path,
+    probe: &dyn FsProbe,
+    collector: &mut SnapshotCollector,
+) -> (u64, Option<SystemTime>, Vec<FileId>) {
     let mut bytes = 0u64;
     let mut latest: Option<SystemTime> = None;
     let mut fids = Vec::new();
@@ -232,13 +288,11 @@ fn dir_stats(dir: &Path, probe: &dyn FsProbe) -> (u64, Option<SystemTime>, Vec<F
         if !entry.file_type().is_file() {
             continue;
         }
-        if let Ok(meta) = entry.metadata() {
-            bytes = bytes.saturating_add(meta.len());
-            if let Ok(m) = meta.modified() {
+        if let Some(fm) = collector.stat_once(entry.path(), probe) {
+            bytes = bytes.saturating_add(fm.logical_size);
+            if let Some(m) = fm.mtime {
                 latest = Some(latest.map_or(m, |prev| prev.max(m)));
             }
-        }
-        if let Ok(fm) = probe.file_meta(entry.path()) {
             fids.push(fm.id);
         }
     }
@@ -251,6 +305,7 @@ fn parse_v2_unit(
     unit_id: &str,
     unit_dir: &Path,
     probe: &dyn FsProbe,
+    collector: &mut SnapshotCollector,
 ) -> V2Unit {
     let fp_dir = unit_dir.join("fingerprint");
     let out_dir = unit_dir.join("out");
@@ -262,36 +317,41 @@ fn parse_v2_unit(
     let mut any_json_seen = false;
     let mut parse_failed = false;
 
-    if let Ok(rd) = std::fs::read_dir(&fp_dir) {
-        for entry in rd.filter_map(|e| e.ok()) {
-            if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
-                continue;
-            }
-            let fname = entry.file_name().to_string_lossy().to_string();
-            let path = entry.path();
-            if fname == "invoked.timestamp" {
-                invoked_mtime = std::fs::symlink_metadata(&path)
-                    .and_then(|m| m.modified())
-                    .ok();
-            } else if fname.ends_with(".json") {
-                any_json_seen = true;
-                match std::fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|s| serde_json::from_str::<FingerprintJson>(&s).ok())
-                {
-                    Some(fp) => {
-                        if let Some(r) = fp.rustc {
-                            rustc_hash = Some(r);
-                        }
-                    }
-                    None => parse_failed = true,
+    if is_real_dir(&fp_dir) {
+        if let Ok(rd) = std::fs::read_dir(&fp_dir) {
+            for entry in rd.filter_map(|e| e.ok()) {
+                if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                    continue;
                 }
-                let stem = fname.trim_end_matches(".json");
-                for prefix in FP_TARGET_PREFIXES {
-                    if let Some(rest) = stem.strip_prefix(prefix) {
-                        let norm = rest.replace('-', "_");
-                        if !target_names.contains(&norm) {
-                            target_names.push(norm);
+                let fname = entry.file_name().to_string_lossy().to_string();
+                let path = entry.path();
+                if fname == "invoked.timestamp" {
+                    invoked_mtime = std::fs::symlink_metadata(&path)
+                        .and_then(|m| m.modified())
+                        .ok();
+                } else if let Some(stem) = fname.strip_suffix(".json") {
+                    any_json_seen = true;
+                    match std::fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<FingerprintJson>(&s).ok())
+                    {
+                        Some(fp) => {
+                            if let Some(r) = fp.rustc {
+                                match rustc_hash {
+                                    Some(existing) if existing != r => parse_failed = true,
+                                    _ => rustc_hash = Some(r),
+                                }
+                            }
+                        }
+                        None => parse_failed = true,
+                    }
+                    for prefix in FP_TARGET_PREFIXES {
+                        if let Some(rest) = stem.strip_prefix(prefix) {
+                            let norm = rest.replace('-', "_");
+                            if !target_names.contains(&norm) {
+                                target_names.push(norm);
+                            }
+                            break;
                         }
                     }
                 }
@@ -304,19 +364,26 @@ fn parse_v2_unit(
         target_names.push(pkg_norm);
     }
 
-    let (estimated_bytes, latest_mtime, _) = dir_stats(unit_dir, probe);
+    let mut estimated_bytes = 0u64;
+    let mut latest_mtime: Option<SystemTime> = None;
     let mut out_file_ids = Vec::new();
-    if is_real_dir(&out_dir) {
-        if let Ok(rd) = std::fs::read_dir(&out_dir) {
-            for entry in rd.filter_map(|e| e.ok()) {
-                if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
-                    continue;
-                }
-                let p = entry.path();
-                if let Ok(fm) = probe.file_meta(&p) {
-                    let fname = entry.file_name().to_string_lossy().to_string();
-                    out_file_ids.push((fname, fm.id, fm.mtime));
-                }
+    for entry in WalkDir::new(unit_dir)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let p = entry.path();
+        if let Some(fm) = collector.stat_once(p, probe) {
+            estimated_bytes = estimated_bytes.saturating_add(fm.logical_size);
+            if let Some(m) = fm.mtime {
+                latest_mtime = Some(latest_mtime.map_or(m, |prev| prev.max(m)));
+            }
+            if p.parent() == Some(out_dir.as_path()) {
+                let fname = entry.file_name().to_string_lossy().to_string();
+                out_file_ids.push((fname, fm.id, fm.mtime));
             }
         }
     }
@@ -343,8 +410,15 @@ fn parse_v2_unit(
     }
 }
 
-fn scan_incremental(profile_dir: &Path, probe: &dyn FsProbe) -> Vec<IncCrateDir> {
+fn scan_incremental(
+    profile_dir: &Path,
+    probe: &dyn FsProbe,
+    collector: &mut SnapshotCollector,
+) -> Vec<IncCrateDir> {
     let inc_root = profile_dir.join("incremental");
+    if !is_real_dir(&inc_root) {
+        return Vec::new();
+    }
     let Ok(rd) = std::fs::read_dir(&inc_root) else {
         return Vec::new();
     };
@@ -372,7 +446,7 @@ fn scan_incremental(profile_dir: &Path, probe: &dyn FsProbe) -> Vec<IncCrateDir>
                 if !sname.starts_with("s-") {
                     continue;
                 }
-                let (sb, sm, _) = dir_stats(&sp, probe);
+                let (sb, sm, _) = dir_stats(&sp, probe, collector);
                 estimated_bytes = estimated_bytes.saturating_add(sb);
                 if let Some(m) = sm {
                     latest_mtime = Some(latest_mtime.map_or(m, |prev| prev.max(m)));
@@ -381,7 +455,11 @@ fn scan_incremental(profile_dir: &Path, probe: &dyn FsProbe) -> Vec<IncCrateDir>
                     .iter()
                     .all(|f| {
                         std::fs::symlink_metadata(sp.join(f))
-                            .map(|m| !m.file_type().is_symlink() && m.file_type().is_file() && m.len() > 0)
+                            .map(|m| {
+                                !m.file_type().is_symlink()
+                                    && m.file_type().is_file()
+                                    && m.len() > 0
+                            })
                             .unwrap_or(false)
                     });
                 // Lock file format: s-<ts>-<id>.lock for dir s-<ts>-<id>-<hash>
@@ -442,25 +520,24 @@ pub fn build_target_latest_ts(v2_units: &[V2Unit]) -> HashMap<String, SystemTime
     }
     let active_group = group_max
         .into_iter()
-        .max_by_key(|(_, t)| *t)
+        .max_by_key(|(h, t)| (*t, *h))
         .map(|(h, _)| h);
 
     let mut map: HashMap<String, SystemTime> = HashMap::new();
     for u in v2_units {
-        let is_active = match (active_group, &u.state) {
-            (Some(ag), UnitParseState::Parsed { rustc_hash, .. }) => *rustc_hash == ag,
-            _ => false,
+        let (rustc_hash, invoked_mtime) = match u.state {
+            UnitParseState::Parsed {
+                rustc_hash,
+                invoked_mtime,
+            } => (rustc_hash, invoked_mtime),
+            UnitParseState::Unparsed => continue,
         };
-        if !is_active {
+        if active_group != Some(rustc_hash) {
             continue;
         }
-        let ts = match &u.state {
-            UnitParseState::Parsed { invoked_mtime, .. } => {
-                invoked_mtime.or_else(|| out_max_mtime(u))
-            }
-            UnitParseState::Unparsed => out_max_mtime(u),
+        let Some(t) = invoked_mtime.or_else(|| out_max_mtime(u)) else {
+            continue;
         };
-        let Some(t) = ts else { continue };
         for key in &u.target_names {
             map.entry(key.clone())
                 .and_modify(|prev| {
@@ -475,6 +552,16 @@ pub fn build_target_latest_ts(v2_units: &[V2Unit]) -> HashMap<String, SystemTime
 }
 
 pub fn scan_profile(profile_id: String, dir: PathBuf, probe: &dyn FsProbe) -> ProfileScan {
+    let mut collector = SnapshotCollector::default();
+    scan_profile_with_collector(profile_id, dir, probe, &mut collector)
+}
+
+fn scan_profile_with_collector(
+    profile_id: String,
+    dir: PathBuf,
+    probe: &dyn FsProbe,
+    collector: &mut SnapshotCollector,
+) -> ProfileScan {
     let mut v2_units = Vec::new();
     let mut legacy_items = Vec::new();
     let mut has_v1 = false;
@@ -483,7 +570,7 @@ pub fn scan_profile(profile_id: String, dir: PathBuf, probe: &dyn FsProbe) -> Pr
         let p = dir.join(v1_name);
         if is_real_dir(&p) {
             has_v1 = true;
-            let (bytes, mtime, fids) = dir_stats(&p, probe);
+            let (bytes, mtime, fids) = dir_stats(&p, probe, collector);
             legacy_items.push(LegacyItem {
                 path: p,
                 latest_mtime: mtime,
@@ -512,13 +599,20 @@ pub fn scan_profile(profile_id: String, dir: PathBuf, probe: &dyn FsProbe) -> Pr
                         if is_real_dir(&sp.join("fingerprint")) && is_real_dir(&sp.join("out")) {
                             found_v2_child = true;
                             let uid = se.file_name().to_string_lossy().to_string();
-                            v2_units.push(parse_v2_unit(&profile_id, &name, &uid, &sp, probe));
+                            v2_units.push(parse_v2_unit(
+                                &profile_id,
+                                &name,
+                                &uid,
+                                &sp,
+                                probe,
+                                collector,
+                            ));
                         }
                     }
                 }
                 if !found_v2_child && is_legacy_build_dir_name(&name) {
                     has_v1 = true;
-                    let (bytes, mtime, fids) = dir_stats(&p, probe);
+                    let (bytes, mtime, fids) = dir_stats(&p, probe, collector);
                     legacy_items.push(LegacyItem {
                         path: p,
                         latest_mtime: mtime,
@@ -548,7 +642,7 @@ pub fn scan_profile(profile_id: String, dir: PathBuf, probe: &dyn FsProbe) -> Pr
             let Some((ext, norm_stem)) = normalize_artifact_stem(&p) else {
                 continue;
             };
-            if let Ok(fm) = probe.file_meta(&p) {
+            if let Some(fm) = collector.stat_once(&p, probe) {
                 top_level_artifacts.push(TopLevelArtifact {
                     path: p,
                     ext,
@@ -562,7 +656,7 @@ pub fn scan_profile(profile_id: String, dir: PathBuf, probe: &dyn FsProbe) -> Pr
         }
     }
 
-    let incremental_dirs = scan_incremental(&dir, probe);
+    let incremental_dirs = scan_incremental(&dir, probe, collector);
     let target_latest_ts = build_target_latest_ts(&v2_units);
 
     ProfileScan {
@@ -578,37 +672,16 @@ pub fn scan_profile(profile_id: String, dir: PathBuf, probe: &dyn FsProbe) -> Pr
 }
 
 pub fn measure_snapshot(target_dir: &Path, probe: &dyn FsProbe) -> SizeSnapshot {
-    let mut snap = SizeSnapshot::default();
-    let mut seen: HashSet<FileId> = HashSet::new();
-    for entry in WalkDir::new(target_dir)
-        .follow_links(false)
-        .into_iter()
-        .filter_map(|e| e.ok())
-    {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let Ok(meta) = probe.file_meta(entry.path()) else {
-            continue;
-        };
-        snap.file_count += 1;
-        snap.apparent_bytes = snap.apparent_bytes.saturating_add(meta.logical_size);
-        if seen.insert(meta.id) {
-            snap.unique_file_count += 1;
-            snap.unique_logical_bytes = snap.unique_logical_bytes.saturating_add(meta.logical_size);
-            snap.allocated_bytes = snap.allocated_bytes.saturating_add(meta.allocated_size);
-            if meta.wof_backed {
-                snap.compressed_file_count += 1;
-            }
-        }
-    }
-    snap
+    let mut collector = SnapshotCollector::default();
+    collector.walk_remaining(target_dir, probe);
+    collector.snapshot
 }
 
 pub fn scan_target(target_dir: &Path, probe: &dyn FsProbe) -> TargetScan {
+    let mut collector = SnapshotCollector::default();
     let profiles: Vec<ProfileScan> = discover_profile_dirs(target_dir)
         .into_iter()
-        .map(|(id, p)| scan_profile(id, p, probe))
+        .map(|(id, p)| scan_profile_with_collector(id, p, probe, &mut collector))
         .collect();
 
     let has_v1 = profiles
@@ -624,7 +697,8 @@ pub fn scan_target(target_dir: &Path, probe: &dyn FsProbe) -> TargetScan {
         (false, false) => TargetLayout::Empty,
     };
 
-    let snapshot = measure_snapshot(target_dir, probe);
+    collector.walk_remaining(target_dir, probe);
+    let snapshot = collector.snapshot;
     TargetScan {
         target_dir: target_dir.to_path_buf(),
         layout,
@@ -702,6 +776,10 @@ mod tests {
         assert_eq!(
             normalize_artifact_stem(Path::new("anyeasier_lib.lib")),
             Some(("lib".to_string(), "anyeasier_lib".to_string()))
+        );
+        assert_eq!(
+            normalize_artifact_stem(Path::new("lib.rlib")),
+            Some(("rlib".to_string(), "lib".to_string()))
         );
         assert_eq!(normalize_artifact_stem(Path::new("notes.txt")), None);
     }
@@ -784,5 +862,105 @@ mod tests {
 
         let map = build_target_latest_ts(&[unit]);
         assert_eq!(map.get("demo").copied(), Some(out_t2));
+    }
+
+    #[test]
+    fn conflicting_rustc_hashes_yield_unparsed_unit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dbg = tmp.path().join("debug");
+        let u = dbg.join("build").join("dual").join("0123456789abcdef");
+        std::fs::create_dir_all(u.join("fingerprint")).unwrap();
+        std::fs::create_dir_all(u.join("out")).unwrap();
+        std::fs::write(u.join("fingerprint").join("lib-dual.json"), r#"{"rustc":11}"#).unwrap();
+        std::fs::write(u.join("fingerprint").join("bin-dual.json"), r#"{"rustc":22}"#).unwrap();
+
+        let probe = default_probe();
+        let ps = scan_profile("debug".to_string(), dbg, probe.as_ref());
+        assert_eq!(ps.v2_units.len(), 1);
+        assert!(matches!(ps.v2_units[0].state, UnitParseState::Unparsed));
+    }
+
+    struct CountingProbe {
+        inner: Box<dyn FsProbe>,
+        counts: std::sync::Mutex<HashMap<PathBuf, usize>>,
+    }
+
+    impl FsProbe for CountingProbe {
+        fn capabilities(&self, dir: &Path) -> crate::model::FsCapabilities {
+            self.inner.capabilities(dir)
+        }
+
+        fn file_meta(&self, path: &Path) -> std::io::Result<FileMeta> {
+            *self
+                .counts
+                .lock()
+                .unwrap()
+                .entry(path.to_path_buf())
+                .or_insert(0) += 1;
+            self.inner.file_meta(path)
+        }
+    }
+
+    #[test]
+    fn scan_target_probes_each_file_at_most_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path();
+        std::fs::write(t.join(".rustc_info.json"), b"{}").unwrap();
+        std::fs::create_dir_all(t.join("cargo-timings")).unwrap();
+        std::fs::write(t.join("cargo-timings").join("report.html"), b"<html>").unwrap();
+
+        // Depth-1 mixed profile: debug
+        let dbg = t.join("debug");
+        std::fs::create_dir_all(dbg.join("deps")).unwrap();
+        std::fs::write(dbg.join("deps").join("dep.rlib"), b"dep").unwrap();
+        std::fs::create_dir_all(dbg.join("build").join("old-0123456789abcdef")).unwrap();
+        std::fs::write(
+            dbg.join("build").join("old-0123456789abcdef").join("out.bin"),
+            b"legacy",
+        )
+        .unwrap();
+        let u = dbg.join("build").join("app").join("1111111111111111");
+        std::fs::create_dir_all(u.join("fingerprint")).unwrap();
+        std::fs::create_dir_all(u.join("out")).unwrap();
+        std::fs::write(u.join("fingerprint").join("lib-app.json"), r#"{"rustc":99}"#).unwrap();
+        std::fs::write(u.join("out").join("libapp.rlib"), b"rlib").unwrap();
+        let inc_s = dbg.join("incremental").join("app-abc").join("s-1-2-3");
+        std::fs::create_dir_all(&inc_s).unwrap();
+        std::fs::write(inc_s.join("dep-graph.bin"), b"dg").unwrap();
+        std::fs::write(dbg.join("app.exe"), b"exe").unwrap();
+        std::fs::write(dbg.join("notes.txt"), b"txt").unwrap();
+
+        // Depth-2 profile: x86_64-pc-windows-msvc/release
+        let rel = t.join("x86_64-pc-windows-msvc").join("release");
+        std::fs::create_dir_all(rel.join("deps")).unwrap();
+        std::fs::write(rel.join("deps").join("rel.rlib"), b"rel").unwrap();
+        std::fs::write(rel.join("app.exe"), b"relexe").unwrap();
+
+        let probe = CountingProbe {
+            inner: default_probe(),
+            counts: std::sync::Mutex::new(HashMap::new()),
+        };
+        let scan = scan_target(t, &probe);
+        assert_eq!(scan.layout, TargetLayout::Mixed);
+        assert_eq!(scan.profiles.len(), 2);
+
+        let counts = probe.counts.lock().unwrap();
+        assert!(!counts.is_empty());
+        for (path, count) in counts.iter() {
+            assert_eq!(
+                *count, 1,
+                "expected file_meta called exactly once for {}, got {}",
+                path.display(),
+                count
+            );
+        }
+
+        let expected = measure_snapshot(t, default_probe().as_ref());
+        assert_eq!(scan.snapshot, expected);
+        // Confirm direct out/ file collection worked inside the single walk
+        let dbg_scan = scan.profiles.iter().find(|p| p.profile_id == "debug").unwrap();
+        assert_eq!(dbg_scan.v2_units.len(), 1);
+        assert_eq!(dbg_scan.v2_units[0].out_file_ids.len(), 1);
+        assert_eq!(dbg_scan.v2_units[0].out_file_ids[0].0, "libapp.rlib");
     }
 }
