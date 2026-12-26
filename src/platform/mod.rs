@@ -1,4 +1,5 @@
 use crate::model::{CompressionAlgo, FileMeta, FsCapabilities};
+use std::io::IsTerminal;
 use std::path::Path;
 use std::process::Command;
 
@@ -53,14 +54,7 @@ pub fn default_compressor() -> Box<dyn Compressor> {
 }
 
 pub fn is_terminal_stdin() -> bool {
-    #[cfg(windows)]
-    {
-        windows::is_terminal_stdin()
-    }
-    #[cfg(unix)]
-    {
-        unix::is_terminal_stdin()
-    }
+    std::io::stdin().is_terminal()
 }
 
 pub fn configure_detached(cmd: &mut Command) {

@@ -7,10 +7,6 @@ use std::process::{Command, Stdio};
 
 pub struct UnixPlatform;
 
-extern "C" {
-    fn isatty(fd: i32) -> i32;
-}
-
 impl FsProbe for UnixPlatform {
     fn capabilities(&self, _dir: &Path) -> FsCapabilities {
         FsCapabilities {
@@ -54,10 +50,6 @@ impl Compressor for UnixPlatform {
             reason: "unsupported on Unix in v1".to_string(),
         }
     }
-}
-
-pub fn is_terminal_stdin() -> bool {
-    unsafe { isatty(0) != 0 }
 }
 
 pub fn configure_detached(cmd: &mut Command) {

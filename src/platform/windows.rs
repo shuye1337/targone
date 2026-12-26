@@ -18,14 +18,12 @@ const FILE_PROVIDER_CURRENT_VERSION: u32 = 1;
 
 const ERROR_OBJECT_NOT_EXTERNALLY_BACKED: i32 = 342;
 const ERROR_COMPRESSION_NOT_BENEFICIAL: i32 = 344;
+const ERROR_MORE_DATA: i32 = 234;
 const ERROR_SHARING_VIOLATION: i32 = 32;
 const ERROR_ACCESS_DENIED: i32 = 5;
 const ERROR_INVALID_FUNCTION: i32 = 1;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const DETACHED_PROCESS: u32 = 0x0000_0008;
-const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
-const INVALID_HANDLE_VALUE: isize = -1;
 
 type Handle = *mut std::ffi::c_void;
 
@@ -73,6 +71,11 @@ extern "system" {
         fs_name: *mut u16,
         fs_name_size: u32,
     ) -> i32;
+    fn GetVolumePathNameW(
+        file_name: *const u16,
+        volume_path_name: *mut u16,
+        buffer_length: u32,
+    ) -> i32;
     fn DeviceIoControl(
         device: Handle,
         control_code: u32,
@@ -83,8 +86,6 @@ extern "system" {
         bytes_returned: *mut u32,
         overlapped: *mut std::ffi::c_void,
     ) -> i32;
-    fn GetStdHandle(which: u32) -> Handle;
-    fn GetConsoleMode(handle: Handle, mode: *mut u32) -> i32;
 }
 
 pub struct WindowsPlatform;
@@ -112,12 +113,18 @@ fn filetime_to_system_time(ft: FileTime) -> Option<SystemTime> {
 
 fn volume_root_for(dir: &Path) -> Option<String> {
     let canon = std::fs::canonicalize(dir).ok()?;
-    let s = canon.to_string_lossy();
-    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
-    if stripped.len() >= 3 && stripped.as_bytes()[1] == b':' {
-        Some(format!(r"{}:\", &stripped[..1]))
-    } else {
+    let wide = to_wide(canon.as_os_str());
+    let mut buf = vec![0u16; 512];
+    let ok = unsafe { GetVolumePathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    if ok == 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let root = String::from_utf16_lossy(&buf[..len]);
+    if root.is_empty() {
         None
+    } else {
+        Some(root)
     }
 }
 
@@ -165,6 +172,8 @@ fn is_wof_backed(file: &File) -> Result<bool, i32> {
     let code = io::Error::last_os_error().raw_os_error().unwrap_or(0);
     if code == ERROR_OBJECT_NOT_EXTERNALLY_BACKED {
         Ok(false)
+    } else if code == ERROR_MORE_DATA {
+        Ok(true)
     } else {
         Err(code)
     }
@@ -188,7 +197,8 @@ impl FsProbe for WindowsPlatform {
     fn capabilities(&self, dir: &Path) -> FsCapabilities {
         let fs_name = get_fs_name(dir).unwrap_or_else(|| "unknown".to_string());
         let is_ntfs = fs_name.eq_ignore_ascii_case("NTFS");
-        let supports_hardlinks = is_ntfs || fs_name.eq_ignore_ascii_case("ReFS");
+        // GetFileInformationByHandle 64-bit FileIndex is unreliable on ReFS without FileIdInfo.
+        let supports_hardlinks = is_ntfs;
         let (supports_transparent_compression, compression_note) = if is_ntfs {
             (true, None)
         } else {
@@ -208,6 +218,10 @@ impl FsProbe for WindowsPlatform {
     }
 
     fn file_meta(&self, path: &Path) -> io::Result<FileMeta> {
+        // Avoid following symlinks outside target_dir; WOF uses IO_REPARSE_TAG_WOF so is_symlink() is false.
+        if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "symlink"));
+        }
         let file = OpenOptions::new().read(true).open(path)?;
         let mut info = ByHandleFileInformation {
             file_attributes: 0,
@@ -258,6 +272,21 @@ impl Compressor for WindowsPlatform {
     }
 
     fn compress_file(&self, path: &Path, algo: CompressionAlgo) -> CompressOutcome {
+        // Skip symlinks explicitly without checking FILE_ATTRIBUTE_REPARSE_POINT,
+        // because WOF itself uses IO_REPARSE_TAG_WOF on compressed files.
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return CompressOutcome::Skipped {
+                    reason: "symlink skipped".to_string(),
+                };
+            }
+            Ok(_) => {}
+            Err(e) => {
+                return CompressOutcome::Skipped {
+                    reason: format!("metadata failed: {e}"),
+                };
+            }
+        }
         // Check WOF backing on a read-only handle first: opening a WOF-backed file
         // with GENERIC_WRITE causes NTFS to transparently decompress (unback) it.
         let before = {
@@ -332,17 +361,9 @@ impl Compressor for WindowsPlatform {
     }
 }
 
-pub fn is_terminal_stdin() -> bool {
-    let h = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
-    if h.is_null() || (h as isize) == INVALID_HANDLE_VALUE {
-        return false;
-    }
-    let mut mode = 0u32;
-    unsafe { GetConsoleMode(h, &mut mode) != 0 }
-}
-
 pub fn configure_detached(cmd: &mut Command) {
-    cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+    // CREATE_NO_WINDOW is ignored when combined with DETACHED_PROCESS per Win32 docs.
+    cmd.creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -382,6 +403,12 @@ mod tests {
         let after_hl = probe.file_meta(&link).unwrap();
         assert!(after.wof_backed);
         assert!(after_hl.wof_backed);
+        assert!(
+            !std::fs::symlink_metadata(&file)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         assert_eq!(after.id, before.id);
         assert_eq!(after.mtime_ns, before.mtime_ns);
         assert_eq!(after.link_count, 2);
@@ -422,5 +449,31 @@ mod tests {
         }
         assert!(!probe.file_meta(&file).unwrap().wof_backed);
         assert_eq!(std::fs::read(&file).unwrap(), data);
+    }
+
+    #[test]
+    fn compress_file_skips_readonly_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let probe = WindowsPlatform;
+        let file = tmp.path().join("readonly.bin");
+        let payload = b"rust-targone-readonly-".repeat(4096);
+        std::fs::write(&file, &payload).unwrap();
+
+        let mut perms = std::fs::metadata(&file).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&file, perms.clone()).unwrap();
+
+        let outcome = probe.compress_file(&file, CompressionAlgo::Xpress8k);
+
+        // Restore write permission before assertions so tempdir cleanup succeeds on Windows.
+        perms.set_readonly(false);
+        std::fs::set_permissions(&file, perms).unwrap();
+
+        match outcome {
+            CompressOutcome::Skipped { reason } => {
+                assert!(reason.contains("open failed"), "unexpected reason: {reason}");
+            }
+            other => panic!("expected Skipped, got {other:?}"),
+        }
     }
 }
