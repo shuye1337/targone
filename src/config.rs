@@ -354,8 +354,27 @@ pub fn global_config_path() -> Option<PathBuf> {
     )
 }
 
+fn is_excluded_by_workspace(
+    ws_root: &Path,
+    ws_table: &toml::map::Map<String, toml::Value>,
+    candidate: &Path,
+) -> bool {
+    let Ok(rel) = candidate.strip_prefix(ws_root) else {
+        return false;
+    };
+    let Some(excludes) = ws_table.get("exclude").and_then(toml::Value::as_array) else {
+        return false;
+    };
+    excludes.iter().filter_map(toml::Value::as_str).any(|entry| {
+        let norm = normalize_lexical(Path::new(entry));
+        !norm.as_os_str().is_empty() && rel.starts_with(&norm)
+    })
+}
+
 /// Finds nearest Cargo workspace root (containing a `[workspace]` table), else nearest
 /// `Cargo.toml` in the ancestor chain from `start`.
+/// If an outer `[workspace]` excludes the nearest nested manifest via `[workspace].exclude`,
+/// returns that nested manifest directory instead.
 pub fn find_workspace_root(start: &Path) -> Option<PathBuf> {
     let mut cur = if start.is_file() {
         start.parent()?
@@ -368,7 +387,12 @@ pub fn find_workspace_root(start: &Path) -> Option<PathBuf> {
         if manifest.is_file() {
             if let Ok(content) = std::fs::read_to_string(&manifest) {
                 if let Ok(val) = toml::from_str::<toml::Value>(&content) {
-                    if val.get("workspace").is_some_and(toml::Value::is_table) {
+                    if let Some(ws_table) = val.get("workspace").and_then(toml::Value::as_table) {
+                        if let Some(ref inner) = nearest_manifest {
+                            if is_excluded_by_workspace(cur, ws_table, inner) {
+                                return Some(inner.clone());
+                            }
+                        }
                         return Some(cur.to_path_buf());
                     }
                 }
@@ -739,6 +763,59 @@ mod tests {
         )
         .unwrap();
         assert_eq!(find_workspace_root(&inner).as_deref(), Some(outer.as_path()));
+    }
+
+    #[test]
+    fn find_workspace_root_respects_workspace_exclude() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let member = ws.join("crates").join("app");
+        let excluded = ws.join("examples").join("plugins");
+        let excluded_nested = excluded.join("nested");
+        let similar_prefix = ws.join("vendor2");
+        for dir in [&member, &excluded_nested, &similar_prefix] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/app\"]\nexclude = [\"./examples/plugins/\", \"vendor\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            member.join("Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            excluded.join("Cargo.toml"),
+            "[package]\nname = \"plugins\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            excluded_nested.join("Cargo.toml"),
+            "[package]\nname = \"nested\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            similar_prefix.join("Cargo.toml"),
+            "[package]\nname = \"vendor2\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        assert_eq!(find_workspace_root(&member).as_deref(), Some(ws.as_path()));
+        assert_eq!(
+            find_workspace_root(&excluded).as_deref(),
+            Some(excluded.as_path())
+        );
+        assert_eq!(
+            find_workspace_root(&excluded_nested).as_deref(),
+            Some(excluded_nested.as_path())
+        );
+        assert_eq!(
+            find_workspace_root(&similar_prefix).as_deref(),
+            Some(ws.as_path())
+        );
     }
 
     #[test]
