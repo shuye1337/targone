@@ -7,7 +7,6 @@ use crate::platform::{CompressOutcome, CompressionCapability};
 use std::collections::HashSet;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use walkdir::WalkDir;
 
 pub struct CompressPass {
     threads: usize,
@@ -70,48 +69,40 @@ impl Pass for CompressPass {
         let inc_cutoff = ctx.now.checked_sub(min_age);
         let mut seen_fids: HashSet<FileId> = HashSet::new();
 
-        for profile in &ctx.scan.profiles {
-            for entry in WalkDir::new(&profile.dir)
-                .follow_links(false)
-                .into_iter()
-                .filter_map(|e| e.ok())
-            {
-                if !entry.file_type().is_file() {
-                    continue;
-                }
-                let p = entry.path();
-                let Ok(rel_target) = p.strip_prefix(&ctx.scan.target_dir) else {
-                    continue;
-                };
-                if is_skipped_path(rel_target) {
-                    continue;
-                }
-                let Ok(meta) = ctx.probe.file_meta(p) else {
-                    continue;
-                };
-                if meta.wof_backed || meta.logical_size < cfg.compress.min_size_bytes {
-                    continue;
-                }
-                if !seen_fids.insert(meta.id) {
-                    continue;
-                }
-                let rel_slash = rel_target.to_string_lossy().replace('\\', "/");
-                let in_incremental =
-                    rel_slash.starts_with("incremental/") || rel_slash.contains("/incremental/");
-                if in_incremental {
-                    match (inc_cutoff, meta.mtime) {
-                        (Some(cutoff), Some(mt)) if mt <= cutoff => {}
-                        _ => continue,
-                    }
-                }
-                plan.actions.push(PlannedAction::Compress {
-                    profile_id: profile.profile_id.clone(),
-                    path: p.to_path_buf(),
-                    logical_bytes: meta.logical_size,
-                    algo: cfg.compress.algorithm,
-                });
+        for (p, meta) in &ctx.scan.meta_cache {
+            if meta.wof_backed || meta.logical_size < cfg.compress.min_size_bytes {
+                continue;
             }
+            let Some(profile) = ctx.scan.profiles.iter().find(|pr| p.starts_with(&pr.dir)) else {
+                continue;
+            };
+            let Ok(rel_target) = p.strip_prefix(&ctx.scan.target_dir) else {
+                continue;
+            };
+            if is_skipped_path(rel_target) {
+                continue;
+            }
+            let rel_slash = rel_target.to_string_lossy().replace('\\', "/");
+            let in_incremental =
+                rel_slash.starts_with("incremental/") || rel_slash.contains("/incremental/");
+            if in_incremental {
+                match (inc_cutoff, meta.mtime) {
+                    (Some(cutoff), Some(mt)) if mt <= cutoff => {}
+                    _ => continue,
+                }
+            }
+            if !seen_fids.insert(meta.id) {
+                continue;
+            }
+            plan.actions.push(PlannedAction::Compress {
+                profile_id: profile.profile_id.clone(),
+                path: p.clone(),
+                logical_bytes: meta.logical_size,
+                algo: cfg.compress.algorithm,
+            });
         }
+        plan.actions
+            .sort_by(|a, b| a.primary_path().cmp(b.primary_path()));
         plan
     }
 

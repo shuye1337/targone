@@ -121,6 +121,7 @@ pub struct TargetScan {
     pub layout: TargetLayout,
     pub profiles: Vec<ProfileScan>,
     pub snapshot: SizeSnapshot,
+    pub meta_cache: HashMap<PathBuf, FileMeta>,
 }
 
 fn is_ignored_dir_name(name: &str) -> bool {
@@ -232,19 +233,117 @@ pub fn discover_profile_dirs(target_dir: &Path) -> Vec<(String, PathBuf)> {
     out
 }
 
+fn probe_worker_count() -> usize {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    (cpus / 2).clamp(1, 4)
+}
+
 #[derive(Default)]
 struct SnapshotCollector {
     snapshot: SizeSnapshot,
     seen_fids: HashSet<FileId>,
-    visited_paths: HashSet<PathBuf>,
+    meta_cache: HashMap<PathBuf, FileMeta>,
+    failed_paths: HashSet<PathBuf>,
+    queued: HashSet<PathBuf>,
+    pending: Vec<PathBuf>,
 }
 
 impl SnapshotCollector {
-    fn stat_once(&mut self, path: &Path, probe: &dyn FsProbe) -> Option<FileMeta> {
-        if !self.visited_paths.insert(path.to_path_buf()) {
-            return None;
+    fn queue_path(&mut self, path: &Path) -> bool {
+        if self.queued.contains(path)
+            || self.meta_cache.contains_key(path)
+            || self.failed_paths.contains(path)
+        {
+            return false;
         }
-        let meta = probe.file_meta(path).ok()?;
+        let owned = path.to_path_buf();
+        self.queued.insert(owned.clone());
+        self.pending.push(owned);
+        true
+    }
+
+    fn queue_dir_files(&mut self, dir: &Path) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        for entry in WalkDir::new(dir)
+            .follow_links(false)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let p = entry.path();
+            if self.queue_path(p) {
+                files.push(p.to_path_buf());
+            }
+        }
+        files
+    }
+
+    fn queue_remaining(&mut self, root: &Path) {
+        for entry in WalkDir::new(root)
+            .follow_links(false)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let _ = self.queue_path(entry.path());
+        }
+    }
+
+    fn flush(&mut self, probe: &dyn FsProbe) {
+        let unprobed = std::mem::take(&mut self.pending);
+        self.queued.clear();
+        if unprobed.is_empty() {
+            return;
+        }
+        let threads = probe_worker_count().min(unprobed.len());
+        let results: Vec<(PathBuf, Option<FileMeta>)> = if unprobed.len() < 64 || threads <= 1 {
+            unprobed
+                .into_iter()
+                .map(|p| {
+                    let m = probe.file_meta(&p).ok();
+                    (p, m)
+                })
+                .collect()
+        } else {
+            let chunk_size = unprobed.len().div_ceil(threads);
+            let mut batches: Vec<Vec<(PathBuf, Option<FileMeta>)>> = Vec::with_capacity(threads);
+            std::thread::scope(|s| {
+                let handles: Vec<_> = unprobed
+                    .chunks(chunk_size.max(1))
+                    .map(|chunk| {
+                        s.spawn(move || {
+                            let mut out = Vec::with_capacity(chunk.len());
+                            for p in chunk {
+                                let m = probe.file_meta(p).ok();
+                                out.push((p.clone(), m));
+                            }
+                            out
+                        })
+                    })
+                    .collect();
+                for h in handles {
+                    batches.push(h.join().unwrap());
+                }
+            });
+            batches.into_iter().flatten().collect()
+        };
+        for (path, meta_opt) in results {
+            match meta_opt {
+                Some(meta) => self.record_meta(path, meta),
+                None => {
+                    self.failed_paths.insert(path);
+                }
+            }
+        }
+    }
+
+    fn record_meta(&mut self, path: PathBuf, meta: FileMeta) {
         self.snapshot.file_count += 1;
         self.snapshot.apparent_bytes = self
             .snapshot
@@ -264,40 +363,65 @@ impl SnapshotCollector {
                 self.snapshot.compressed_file_count += 1;
             }
         }
-        Some(meta)
-    }
-
-    fn walk_remaining(&mut self, root: &Path, probe: &dyn FsProbe) {
-        for entry in WalkDir::new(root)
-            .follow_links(false)
-            .into_iter()
-            .filter_map(|e| e.ok())
-        {
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let _ = self.stat_once(entry.path(), probe);
-        }
+        self.meta_cache.insert(path, meta);
     }
 }
 
-fn dir_stats(
-    dir: &Path,
-    probe: &dyn FsProbe,
-    collector: &mut SnapshotCollector,
+struct PendingV2Unit {
+    profile_id: String,
+    pkg_name: String,
+    unit_id: String,
+    unit_dir: PathBuf,
+    out_dir: PathBuf,
+    has_run_dir: bool,
+    target_names: Vec<String>,
+    state: UnitParseState,
+    files: Vec<PathBuf>,
+}
+
+struct PendingLegacyItem {
+    path: PathBuf,
+    files: Vec<PathBuf>,
+}
+
+struct PendingTopArtifact {
+    path: PathBuf,
+    ext: String,
+    normalized_stem: String,
+}
+
+struct PendingIncSession {
+    path: PathBuf,
+    lock_path: Option<PathBuf>,
+    finalized: bool,
+    files: Vec<PathBuf>,
+}
+
+struct PendingIncCrateDir {
+    crate_name: String,
+    path: PathBuf,
+    sessions: Vec<PendingIncSession>,
+}
+
+struct PendingProfile {
+    profile_id: String,
+    dir: PathBuf,
+    layout: TargetLayout,
+    v2_units: Vec<PendingV2Unit>,
+    legacy_items: Vec<PendingLegacyItem>,
+    top_level_artifacts: Vec<PendingTopArtifact>,
+    incremental_dirs: Vec<PendingIncCrateDir>,
+}
+
+fn summarize_files(
+    files: &[PathBuf],
+    meta_cache: &HashMap<PathBuf, FileMeta>,
 ) -> (u64, Option<SystemTime>, Vec<FileId>) {
     let mut bytes = 0u64;
     let mut latest: Option<SystemTime> = None;
-    let mut fids = Vec::new();
-    for entry in WalkDir::new(dir)
-        .follow_links(false)
-        .into_iter()
-        .filter_map(|e| e.ok())
-    {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        if let Some(fm) = collector.stat_once(entry.path(), probe) {
+    let mut fids = Vec::with_capacity(files.len());
+    for p in files {
+        if let Some(fm) = meta_cache.get(p) {
             bytes = bytes.saturating_add(fm.logical_size);
             if let Some(m) = fm.mtime {
                 latest = Some(latest.map_or(m, |prev| prev.max(m)));
@@ -308,14 +432,13 @@ fn dir_stats(
     (bytes, latest, fids)
 }
 
-fn parse_v2_unit(
+fn collect_v2_unit(
     profile_id: &str,
     pkg_name: &str,
     unit_id: &str,
     unit_dir: &Path,
-    probe: &dyn FsProbe,
     collector: &mut SnapshotCollector,
-) -> V2Unit {
+) -> PendingV2Unit {
     let fp_dir = unit_dir.join("fingerprint");
     let out_dir = unit_dir.join("out");
     let has_run_dir = is_real_dir(&unit_dir.join("run"));
@@ -373,29 +496,7 @@ fn parse_v2_unit(
         target_names.push(pkg_norm);
     }
 
-    let mut estimated_bytes = 0u64;
-    let mut latest_mtime: Option<SystemTime> = None;
-    let mut out_file_ids = Vec::new();
-    for entry in WalkDir::new(unit_dir)
-        .follow_links(false)
-        .into_iter()
-        .filter_map(|e| e.ok())
-    {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let p = entry.path();
-        if let Some(fm) = collector.stat_once(p, probe) {
-            estimated_bytes = estimated_bytes.saturating_add(fm.logical_size);
-            if let Some(m) = fm.mtime {
-                latest_mtime = Some(latest_mtime.map_or(m, |prev| prev.max(m)));
-            }
-            if p.parent() == Some(out_dir.as_path()) {
-                let fname = entry.file_name().to_string_lossy().to_string();
-                out_file_ids.push((fname, fm.id, fm.mtime));
-            }
-        }
-    }
+    let files = collector.queue_dir_files(unit_dir);
 
     let state = match (any_json_seen, parse_failed, rustc_hash) {
         (true, false, Some(h)) => UnitParseState::Parsed {
@@ -405,25 +506,23 @@ fn parse_v2_unit(
         _ => UnitParseState::Unparsed,
     };
 
-    V2Unit {
+    PendingV2Unit {
         profile_id: profile_id.to_string(),
         pkg_name: pkg_name.to_string(),
         unit_id: unit_id.to_string(),
         unit_dir: unit_dir.to_path_buf(),
+        out_dir,
         has_run_dir,
         target_names,
-        latest_mtime,
         state,
-        estimated_bytes,
-        out_file_ids,
+        files,
     }
 }
 
-fn scan_incremental(
+fn collect_incremental(
     profile_dir: &Path,
-    probe: &dyn FsProbe,
     collector: &mut SnapshotCollector,
-) -> Vec<IncCrateDir> {
+) -> Vec<PendingIncCrateDir> {
     let inc_root = profile_dir.join("incremental");
     if !is_real_dir(&inc_root) {
         return Vec::new();
@@ -443,8 +542,6 @@ fn scan_incremental(
             None => name.clone(),
         };
         let mut sessions = Vec::new();
-        let mut latest_mtime: Option<SystemTime> = None;
-        let mut estimated_bytes = 0u64;
         if let Ok(srd) = std::fs::read_dir(&dir) {
             for se in srd.filter_map(|e| e.ok()) {
                 if !se.file_type().map(|t| t.is_dir()).unwrap_or(false) {
@@ -455,11 +552,7 @@ fn scan_incremental(
                 if !sname.starts_with("s-") {
                     continue;
                 }
-                let (sb, sm, _) = dir_stats(&sp, probe, collector);
-                estimated_bytes = estimated_bytes.saturating_add(sb);
-                if let Some(m) = sm {
-                    latest_mtime = Some(latest_mtime.map_or(m, |prev| prev.max(m)));
-                }
+                let files = collector.queue_dir_files(&sp);
                 let finalized = ["dep-graph.bin", "query-cache.bin", "work-products.bin"]
                     .iter()
                     .all(|f| {
@@ -473,21 +566,17 @@ fn scan_incremental(
                     });
                 // Lock file format: s-<ts>-<id>.lock for dir s-<ts>-<id>-<hash>
                 let lock_path = session_lock_path(&dir, &sname).filter(|lp| is_real_file(lp));
-                sessions.push(IncSession {
+                sessions.push(PendingIncSession {
                     path: sp,
                     lock_path,
-                    latest_mtime: sm,
                     finalized,
-                    estimated_bytes: sb,
+                    files,
                 });
             }
         }
-        sessions.sort_by(|a, b| a.latest_mtime.cmp(&b.latest_mtime));
-        out.push(IncCrateDir {
+        out.push(PendingIncCrateDir {
             crate_name,
             path: dir,
-            latest_mtime,
-            estimated_bytes,
             sessions,
         });
     }
@@ -557,17 +646,11 @@ pub fn build_target_latest_ts(v2_units: &[V2Unit]) -> HashMap<String, SystemTime
     map
 }
 
-pub fn scan_profile(profile_id: String, dir: PathBuf, probe: &dyn FsProbe) -> ProfileScan {
-    let mut collector = SnapshotCollector::default();
-    scan_profile_with_collector(profile_id, dir, probe, &mut collector)
-}
-
-fn scan_profile_with_collector(
+fn collect_profile(
     profile_id: String,
     dir: PathBuf,
-    probe: &dyn FsProbe,
     collector: &mut SnapshotCollector,
-) -> ProfileScan {
+) -> PendingProfile {
     let mut v2_units = Vec::new();
     let mut legacy_items = Vec::new();
     let mut has_v1 = false;
@@ -576,13 +659,8 @@ fn scan_profile_with_collector(
         let p = dir.join(v1_name);
         if is_real_dir(&p) {
             has_v1 = true;
-            let (bytes, mtime, fids) = dir_stats(&p, probe, collector);
-            legacy_items.push(LegacyItem {
-                path: p,
-                latest_mtime: mtime,
-                estimated_bytes: bytes,
-                file_ids: fids,
-            });
+            let files = collector.queue_dir_files(&p);
+            legacy_items.push(PendingLegacyItem { path: p, files });
         }
     }
 
@@ -605,26 +683,14 @@ fn scan_profile_with_collector(
                         if is_real_dir(&sp.join("fingerprint")) && is_real_dir(&sp.join("out")) {
                             found_v2_child = true;
                             let uid = se.file_name().to_string_lossy().to_string();
-                            v2_units.push(parse_v2_unit(
-                                &profile_id,
-                                &name,
-                                &uid,
-                                &sp,
-                                probe,
-                                collector,
-                            ));
+                            v2_units.push(collect_v2_unit(&profile_id, &name, &uid, &sp, collector));
                         }
                     }
                 }
                 if !found_v2_child && is_legacy_build_dir_name(&name) {
                     has_v1 = true;
-                    let (bytes, mtime, fids) = dir_stats(&p, probe, collector);
-                    legacy_items.push(LegacyItem {
-                        path: p,
-                        latest_mtime: mtime,
-                        estimated_bytes: bytes,
-                        file_ids: fids,
-                    });
+                    let files = collector.queue_dir_files(&p);
+                    legacy_items.push(PendingLegacyItem { path: p, files });
                 }
             }
         }
@@ -648,27 +714,143 @@ fn scan_profile_with_collector(
             let Some((ext, norm_stem)) = normalize_artifact_stem(&p) else {
                 continue;
             };
-            if let Some(fm) = collector.stat_once(&p, probe) {
-                top_level_artifacts.push(TopLevelArtifact {
+            if collector.queue_path(&p) {
+                top_level_artifacts.push(PendingTopArtifact {
                     path: p,
                     ext,
                     normalized_stem: norm_stem,
-                    file_id: fm.id,
-                    link_count: fm.link_count,
-                    size: fm.logical_size,
-                    mtime: fm.mtime,
                 });
             }
         }
     }
 
-    let incremental_dirs = scan_incremental(&dir, probe, collector);
-    let target_latest_ts = build_target_latest_ts(&v2_units);
+    let incremental_dirs = collect_incremental(&dir, collector);
 
-    ProfileScan {
+    PendingProfile {
         profile_id,
         dir,
         layout,
+        v2_units,
+        legacy_items,
+        top_level_artifacts,
+        incremental_dirs,
+    }
+}
+
+fn finalize_profile(
+    pending: PendingProfile,
+    meta_cache: &HashMap<PathBuf, FileMeta>,
+) -> ProfileScan {
+    let v2_units: Vec<V2Unit> = pending
+        .v2_units
+        .into_iter()
+        .map(|u| {
+            let mut estimated_bytes = 0u64;
+            let mut latest_mtime: Option<SystemTime> = None;
+            let mut out_file_ids = Vec::new();
+            for p in &u.files {
+                if let Some(fm) = meta_cache.get(p) {
+                    estimated_bytes = estimated_bytes.saturating_add(fm.logical_size);
+                    if let Some(m) = fm.mtime {
+                        latest_mtime = Some(latest_mtime.map_or(m, |prev| prev.max(m)));
+                    }
+                    if p.parent() == Some(u.out_dir.as_path()) {
+                        let fname = p
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_string();
+                        out_file_ids.push((fname, fm.id, fm.mtime));
+                    }
+                }
+            }
+            V2Unit {
+                profile_id: u.profile_id,
+                pkg_name: u.pkg_name,
+                unit_id: u.unit_id,
+                unit_dir: u.unit_dir,
+                has_run_dir: u.has_run_dir,
+                target_names: u.target_names,
+                latest_mtime,
+                state: u.state,
+                estimated_bytes,
+                out_file_ids,
+            }
+        })
+        .collect();
+
+    let legacy_items: Vec<LegacyItem> = pending
+        .legacy_items
+        .into_iter()
+        .map(|item| {
+            let (bytes, mtime, fids) = summarize_files(&item.files, meta_cache);
+            LegacyItem {
+                path: item.path,
+                latest_mtime: mtime,
+                estimated_bytes: bytes,
+                file_ids: fids,
+            }
+        })
+        .collect();
+
+    let top_level_artifacts: Vec<TopLevelArtifact> = pending
+        .top_level_artifacts
+        .into_iter()
+        .filter_map(|a| {
+            let fm = meta_cache.get(&a.path)?;
+            Some(TopLevelArtifact {
+                path: a.path,
+                ext: a.ext,
+                normalized_stem: a.normalized_stem,
+                file_id: fm.id,
+                link_count: fm.link_count,
+                size: fm.logical_size,
+                mtime: fm.mtime,
+            })
+        })
+        .collect();
+
+    let incremental_dirs: Vec<IncCrateDir> = pending
+        .incremental_dirs
+        .into_iter()
+        .map(|inc| {
+            let mut latest_mtime: Option<SystemTime> = None;
+            let mut estimated_bytes = 0u64;
+            let mut sessions: Vec<IncSession> = inc
+                .sessions
+                .into_iter()
+                .map(|s| {
+                    let (sb, sm, _) = summarize_files(&s.files, meta_cache);
+                    estimated_bytes = estimated_bytes.saturating_add(sb);
+                    if let Some(m) = sm {
+                        latest_mtime = Some(latest_mtime.map_or(m, |prev| prev.max(m)));
+                    }
+                    IncSession {
+                        path: s.path,
+                        lock_path: s.lock_path,
+                        latest_mtime: sm,
+                        finalized: s.finalized,
+                        estimated_bytes: sb,
+                    }
+                })
+                .collect();
+            sessions.sort_by(|a, b| a.latest_mtime.cmp(&b.latest_mtime));
+            IncCrateDir {
+                crate_name: inc.crate_name,
+                path: inc.path,
+                latest_mtime,
+                estimated_bytes,
+                sessions,
+            }
+        })
+        .collect();
+
+    let target_latest_ts = build_target_latest_ts(&v2_units);
+
+    ProfileScan {
+        profile_id: pending.profile_id,
+        dir: pending.dir,
+        layout: pending.layout,
         v2_units,
         legacy_items,
         top_level_artifacts,
@@ -677,17 +859,33 @@ fn scan_profile_with_collector(
     }
 }
 
+pub fn scan_profile(profile_id: String, dir: PathBuf, probe: &dyn FsProbe) -> ProfileScan {
+    let mut collector = SnapshotCollector::default();
+    let pending = collect_profile(profile_id, dir, &mut collector);
+    collector.flush(probe);
+    finalize_profile(pending, &collector.meta_cache)
+}
+
 pub fn measure_snapshot(target_dir: &Path, probe: &dyn FsProbe) -> SizeSnapshot {
     let mut collector = SnapshotCollector::default();
-    collector.walk_remaining(target_dir, probe);
+    collector.queue_remaining(target_dir);
+    collector.flush(probe);
     collector.snapshot
 }
 
 pub fn scan_target(target_dir: &Path, probe: &dyn FsProbe) -> TargetScan {
     let mut collector = SnapshotCollector::default();
-    let profiles: Vec<ProfileScan> = discover_profile_dirs(target_dir)
+    let pending_profiles: Vec<PendingProfile> = discover_profile_dirs(target_dir)
         .into_iter()
-        .map(|(id, p)| scan_profile_with_collector(id, p, probe, &mut collector))
+        .map(|(id, p)| collect_profile(id, p, &mut collector))
+        .collect();
+
+    collector.queue_remaining(target_dir);
+    collector.flush(probe);
+
+    let profiles: Vec<ProfileScan> = pending_profiles
+        .into_iter()
+        .map(|p| finalize_profile(p, &collector.meta_cache))
         .collect();
 
     let has_v1 = profiles
@@ -703,13 +901,14 @@ pub fn scan_target(target_dir: &Path, probe: &dyn FsProbe) -> TargetScan {
         (false, false) => TargetLayout::Empty,
     };
 
-    collector.walk_remaining(target_dir, probe);
     let snapshot = collector.snapshot;
+    let meta_cache = collector.meta_cache;
     TargetScan {
         target_dir: target_dir.to_path_buf(),
         layout,
         profiles,
         snapshot,
+        meta_cache,
     }
 }
 

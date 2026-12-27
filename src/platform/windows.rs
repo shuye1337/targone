@@ -23,6 +23,9 @@ const ERROR_SHARING_VIOLATION: i32 = 32;
 const ERROR_ACCESS_DENIED: i32 = 5;
 const ERROR_INVALID_FUNCTION: i32 = 1;
 
+const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x0000_0200;
+const FILE_ATTRIBUTE_COMPRESSED: u32 = 0x0000_0800;
+
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 type Handle = *mut std::ffi::c_void;
@@ -240,8 +243,26 @@ impl FsProbe for WindowsPlatform {
             return Err(io::Error::last_os_error());
         }
         let logical_size = ((info.file_size_high as u64) << 32) | (info.file_size_low as u64);
-        let allocated_size = get_compressed_size(path, logical_size);
-        let wof_backed = is_wof_backed(&file).unwrap_or(false);
+        let is_sparse_or_compressed =
+            (info.file_attributes & (FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_COMPRESSED)) != 0;
+        let (allocated_size, wof_backed) = if logical_size == 0 {
+            (0, false)
+        } else if logical_size < 4096 {
+            let alloc = if is_sparse_or_compressed {
+                get_compressed_size(path, logical_size)
+            } else {
+                logical_size
+            };
+            (alloc, false)
+        } else {
+            let wof = is_wof_backed(&file).unwrap_or(false);
+            let alloc = if wof || is_sparse_or_compressed {
+                get_compressed_size(path, logical_size)
+            } else {
+                logical_size
+            };
+            (alloc, wof)
+        };
         let mtime = filetime_to_system_time(info.last_write_time);
         let mtime_ns = mtime.map(system_time_to_ns);
         Ok(FileMeta {
@@ -413,6 +434,10 @@ mod tests {
         assert_eq!(after.mtime_ns, before.mtime_ns);
         assert_eq!(after.link_count, 2);
         assert_eq!(after.allocated_size, after_hl.allocated_size);
+        assert_eq!(
+            after.allocated_size,
+            get_compressed_size(&file, after.logical_size)
+        );
         assert_eq!(std::fs::read(&file).unwrap(), payload);
 
         // Idempotent re-compression
@@ -420,6 +445,30 @@ mod tests {
             probe.compress_file(&file, CompressionAlgo::Xpress8k),
             CompressOutcome::AlreadyCompressed
         );
+    }
+
+    #[test]
+    fn file_meta_reports_exact_sizes_for_small_and_empty_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let probe = WindowsPlatform;
+
+        let empty = tmp.path().join("empty.bin");
+        std::fs::write(&empty, b"").unwrap();
+        let empty_meta = probe.file_meta(&empty).unwrap();
+        assert_eq!(empty_meta.logical_size, 0);
+        assert_eq!(empty_meta.allocated_size, 0);
+        assert!(!empty_meta.wof_backed);
+
+        let small = tmp.path().join("small.bin");
+        let payload = vec![0x42u8; 123];
+        std::fs::write(&small, &payload).unwrap();
+        let small_meta = probe.file_meta(&small).unwrap();
+        assert_eq!(small_meta.logical_size, 123);
+        assert_eq!(
+            small_meta.allocated_size,
+            get_compressed_size(&small, small_meta.logical_size)
+        );
+        assert!(!small_meta.wof_backed);
     }
 
     #[test]

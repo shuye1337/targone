@@ -412,56 +412,50 @@ impl Pass for DedupPass {
         let mut blocked_fids: HashSet<FileId> = HashSet::new();
         let mut by_size: HashMap<u64, Vec<Candidate>> = HashMap::new();
 
-        for profile in &ctx.scan.profiles {
-            let build_dir = profile.dir.join("build");
-            if !build_dir.is_dir() {
+        let mut candidates: Vec<(&str, &PathBuf, &crate::model::FileMeta)> = Vec::new();
+        for (p, meta) in &ctx.scan.meta_cache {
+            if meta.logical_size < cfg.dedup.min_size_bytes {
                 continue;
             }
-            for entry in WalkDir::new(&build_dir)
-                .follow_links(false)
-                .into_iter()
-                .filter_map(|e| e.ok())
-            {
-                if !entry.file_type().is_file() {
+            if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                if EXCLUDED_EXTS.contains(&ext.to_ascii_lowercase().as_str()) {
                     continue;
                 }
-                let p = entry.path();
-                let Ok(rel) = p.strip_prefix(&profile.dir) else {
-                    continue;
-                };
-                if !is_in_build_out_dir(rel) {
-                    continue;
-                }
-                if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
-                    if EXCLUDED_EXTS.contains(&ext.to_ascii_lowercase().as_str()) {
-                        continue;
-                    }
-                }
-                let Ok(meta) = ctx.probe.file_meta(p) else {
-                    continue;
-                };
-                if meta.logical_size < cfg.dedup.min_size_bytes {
-                    continue;
-                }
-                if dep_refs.contains(&norm_ref(p)) {
-                    blocked_fids.insert(meta.id);
-                    plan.skipped.push(SkippedItem {
-                        path: p.to_path_buf(),
-                        reason: "referenced by .d dep-info".to_string(),
-                    });
-                    continue;
-                }
-                if !seen_fids.insert(meta.id) {
-                    continue;
-                }
-                by_size.entry(meta.logical_size).or_default().push(Candidate {
-                    profile_id: profile.profile_id.clone(),
-                    path: p.to_path_buf(),
-                    size: meta.logical_size,
-                    file_id: meta.id,
-                    mtime_ns: meta.mtime_ns,
-                });
             }
+            let Some((profile, rel)) = ctx
+                .scan
+                .profiles
+                .iter()
+                .find_map(|pr| p.strip_prefix(&pr.dir).ok().map(|rel| (pr, rel)))
+            else {
+                continue;
+            };
+            if !is_in_build_out_dir(rel) {
+                continue;
+            }
+            candidates.push((profile.profile_id.as_str(), p, meta));
+        }
+        candidates.sort_by(|a, b| a.1.cmp(b.1));
+
+        for (profile_id, p, meta) in candidates {
+            if dep_refs.contains(&norm_ref(p)) {
+                blocked_fids.insert(meta.id);
+                plan.skipped.push(SkippedItem {
+                    path: p.clone(),
+                    reason: "referenced by .d dep-info".to_string(),
+                });
+                continue;
+            }
+            if !seen_fids.insert(meta.id) {
+                continue;
+            }
+            by_size.entry(meta.logical_size).or_default().push(Candidate {
+                profile_id: profile_id.to_string(),
+                path: p.clone(),
+                size: meta.logical_size,
+                file_id: meta.id,
+                mtime_ns: meta.mtime_ns,
+            });
         }
 
         if !blocked_fids.is_empty() {

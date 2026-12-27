@@ -124,6 +124,15 @@ fn clean_and_slim_preserve_zero_rebuild_and_incremental_edits() {
         !re2.contains("Compiling "),
         "unexpected rebuild after slim:\n{re2}"
     );
+    let exe = target
+        .join("debug")
+        .join(if cfg!(windows) { "app.exe" } else { "app" });
+    let run1 = Command::new(&exe).output().unwrap();
+    assert!(run1.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&run1.stdout).trim(),
+        "hello-targone"
+    );
 
     // Edit one line -> incremental rebuild works and output updates
     std::fs::write(
@@ -132,10 +141,7 @@ fn clean_and_slim_preserve_zero_rebuild_and_incremental_edits() {
     )
     .unwrap();
     let _ = run_cargo_build(tmp.path(), None);
-    let exe = target
-        .join("debug")
-        .join(if cfg!(windows) { "app.exe" } else { "app" });
-    let run = Command::new(exe).output().unwrap();
+    let run = Command::new(&exe).output().unwrap();
     assert!(run.status.success());
     assert_eq!(
         String::from_utf8_lossy(&run.stdout).trim(),
@@ -164,11 +170,37 @@ fn wrapper_records_ledger_does_not_hang_and_preserves_cache() {
 
     let ledger_text =
         std::fs::read_to_string(target.join(".targone").join("ledger.jsonl")).unwrap();
-    assert!(ledger_text.contains("mylib"), "expected mylib in ledger");
-    assert!(ledger_text.contains("app"), "expected app in ledger");
+    let entries: Vec<targone::ledger::LedgerEntry> = ledger_text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid ledger JSONL line"))
+        .collect();
+    assert!(!entries.is_empty(), "expected non-empty ledger entries");
+    for entry in &entries {
+        assert!(
+            !entry.rustc_id.trim().is_empty(),
+            "expected non-empty rustc_id in ledger entry: {entry:?}"
+        );
+        assert!(
+            entry
+                .unit_dir
+                .as_ref()
+                .map(|p| !p.as_os_str().is_empty())
+                .unwrap_or(false),
+            "expected non-empty unit_dir in ledger entry: {entry:?}"
+        );
+    }
     assert!(
-        ledger_text.contains("extern_paths"),
-        "expected extern_paths in ledger"
+        entries.iter().any(|e| e.pkg_name == "mylib"),
+        "expected mylib in ledger"
+    );
+    assert!(
+        entries.iter().any(|e| e.pkg_name == "app"),
+        "expected app in ledger"
+    );
+    assert!(
+        entries.iter().any(|e| !e.extern_paths.is_empty()),
+        "expected non-empty extern_paths in ledger"
     );
 
     let cln = Command::new(&targone)
@@ -305,6 +337,11 @@ fn live_cargo_build_script_lock_blocks_targone() {
         lock_path.exists(),
         "expected {} to exist during live cargo build",
         lock_path.display()
+    );
+    assert!(
+        marker_path.exists(),
+        "expected {} to exist during live cargo build",
+        marker_path.display()
     );
 
     let out = Command::new(&targone)
