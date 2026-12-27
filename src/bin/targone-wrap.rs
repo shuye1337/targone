@@ -1,3 +1,4 @@
 fn main() {
-    std::process::exit(1);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    std::process::exit(targone::wrapper::run(&args));
 }
