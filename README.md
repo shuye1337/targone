@@ -14,8 +14,8 @@ Rust 项目 `target/` 目录用久了很容易涨到几十 GB。用 **Targone** 
 | 阶段 | 实际磁盘占用 | 耗时 | 随后 `cargo build` |
 | --- | ---: | ---: | --- |
 | 初始状态 | 24.09 GiB | — | — |
-| 执行 `targone clean --yes` | 5.89 GiB（-18.19 GiB） | 8.7 s | 0 个 crate 重编 |
-| 执行 `targone slim --yes` | 2.44 GiB（-3.45 GiB） | 9.9 s | 0 个 crate 重编 |
+| 执行 `targone clean --yes` | 5.89 GiB（-18.19 GiB，-75.5%） | 8.7 s | 0 个 crate 重编 |
+| 执行 `targone slim --yes` | 2.44 GiB（-3.45 GiB，较清理后 -58.6%，累计 -89.9%） | 9.9 s | 0 个 crate 重编 |
 | 再次执行 `targone slim --yes` | 2.44 GiB（未重复压缩） | 1.2 s | — |
 
 （清理前建立索引在热缓存下耗时约 2.5～2.8 秒。）
