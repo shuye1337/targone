@@ -42,15 +42,14 @@ pub(crate) fn norm_path_key(p: &Path) -> String {
     let s = p.to_string_lossy();
     #[cfg(windows)]
     {
-        let s = s.replace('/', "\\");
-        let s = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        let s = s.replace('/', "\\").to_ascii_lowercase();
+        if let Some(rest) = s.strip_prefix(r"\\?\unc\") {
             format!(r"\\{rest}")
         } else if let Some(rest) = s.strip_prefix(r"\\?\") {
             rest.to_string()
         } else {
             s
-        };
-        s.to_ascii_lowercase()
+        }
     }
     #[cfg(not(windows))]
     {

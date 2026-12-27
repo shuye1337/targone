@@ -23,17 +23,51 @@ pub trait ContentStore {
     fn lookup_or_insert(&mut self, hash: &[u8; 32], candidate: &Path) -> Option<PathBuf>;
 }
 
+#[derive(Debug, Clone)]
+struct CanonicalEntry {
+    profile_id: String,
+    path: PathBuf,
+    file_id: FileId,
+    mtime_ns: Option<i128>,
+}
+
 #[derive(Default)]
 pub struct IntraTargetStore {
-    map: HashMap<[u8; 32], PathBuf>,
+    map: HashMap<[u8; 32], CanonicalEntry>,
+}
+
+impl IntraTargetStore {
+    fn lookup_or_insert_entry(
+        &mut self,
+        hash: &[u8; 32],
+        entry: CanonicalEntry,
+    ) -> Option<CanonicalEntry> {
+        if let Some(existing) = self.map.get(hash) {
+            Some(existing.clone())
+        } else {
+            self.map.insert(*hash, entry);
+            None
+        }
+    }
 }
 
 impl ContentStore for IntraTargetStore {
     fn lookup_or_insert(&mut self, hash: &[u8; 32], candidate: &Path) -> Option<PathBuf> {
         if let Some(existing) = self.map.get(hash) {
-            Some(existing.clone())
+            Some(existing.path.clone())
         } else {
-            self.map.insert(*hash, candidate.to_path_buf());
+            self.map.insert(
+                *hash,
+                CanonicalEntry {
+                    profile_id: String::new(),
+                    path: candidate.to_path_buf(),
+                    file_id: FileId {
+                        volume: 0,
+                        index: 0,
+                    },
+                    mtime_ns: None,
+                },
+            );
             None
         }
     }
@@ -45,11 +79,68 @@ fn norm_ref(p: &Path) -> String {
     let key = norm_path_key(p);
     #[cfg(windows)]
     {
-        key
+        let (prefix, rest) = if let Some(r) = key.strip_prefix(r"\\") {
+            (r"\\", r)
+        } else if key.len() >= 3
+            && key.as_bytes()[0].is_ascii_alphabetic()
+            && key.as_bytes()[1] == b':'
+            && key.as_bytes()[2] == b'\\'
+        {
+            (&key[..3], &key[3..])
+        } else if let Some(r) = key.strip_prefix('\\') {
+            (r"\", r)
+        } else {
+            ("", key.as_str())
+        };
+        let mut parts: Vec<&str> = Vec::new();
+        for seg in rest.split('\\') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                if let Some(last) = parts.last() {
+                    if *last != ".." {
+                        parts.pop();
+                        continue;
+                    }
+                }
+                if prefix.is_empty() {
+                    parts.push("..");
+                }
+            } else {
+                parts.push(seg);
+            }
+        }
+        format!("{prefix}{}", parts.join("\\"))
     }
     #[cfg(not(windows))]
     {
-        key.replace('\\', "/")
+        let key = key.replace('\\', "/");
+        let is_abs = key.starts_with('/');
+        let mut parts: Vec<&str> = Vec::new();
+        for seg in key.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                if let Some(last) = parts.last() {
+                    if *last != ".." {
+                        parts.pop();
+                        continue;
+                    }
+                }
+                if !is_abs {
+                    parts.push("..");
+                }
+            } else {
+                parts.push(seg);
+            }
+        }
+        if is_abs {
+            format!("/{}", parts.join("/"))
+        } else {
+            parts.join("/")
+        }
     }
 }
 
@@ -86,14 +177,12 @@ fn join_dep_continuations(content: &str) -> Vec<String> {
     let mut logical = Vec::new();
     let mut current = String::new();
     for raw in content.lines() {
-        let line = raw.trim_end_matches('\r');
-        let trimmed = line.trim_end();
-        let trailing_bs = trimmed.bytes().rev().take_while(|&b| b == b'\\').count();
+        let trailing_bs = raw.bytes().rev().take_while(|&b| b == b'\\').count();
         if trailing_bs % 2 == 1 {
-            current.push_str(&trimmed[..trimmed.len() - 1]);
+            current.push_str(&raw[..raw.len() - 1]);
             current.push(' ');
         } else {
-            current.push_str(line);
+            current.push_str(raw);
             if !current.trim().is_empty() {
                 logical.push(std::mem::take(&mut current));
             } else {
@@ -108,27 +197,31 @@ fn join_dep_continuations(content: &str) -> Vec<String> {
 }
 
 fn split_dep_rhs(line: &str) -> Option<&str> {
-    if let Some((_, rhs)) = line.split_once(": ") {
-        return Some(rhs);
-    }
-    if line.trim_end().ends_with(':') {
-        return Some("");
-    }
     let bytes = line.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b':' {
-            let is_win_drive = i == 1
-                && bytes[0].is_ascii_alphabetic()
-                && matches!(bytes.get(2), Some(b'\\' | b'/'));
+    let lead = bytes
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    let mut in_quotes = false;
+    let mut i = lead;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            in_quotes = !in_quotes;
+        } else if b == b':' && !in_quotes {
+            let is_win_drive = i == lead + 1
+                && bytes[lead].is_ascii_alphabetic()
+                && matches!(bytes.get(i + 1), Some(b'\\' | b'/'));
             if !is_win_drive {
                 return Some(&line[i + 1..]);
             }
         }
+        i += 1;
     }
     None
 }
 
-fn parse_dep_tokens(rhs: &str) -> Vec<String> {
+fn parse_dep_tokens(rhs: &str) -> Result<Vec<String>, String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
     let mut chars = rhs.chars().peekable();
@@ -136,8 +229,28 @@ fn parse_dep_tokens(rhs: &str) -> Vec<String> {
     while let Some(ch) = chars.next() {
         match ch {
             '"' => in_quotes = !in_quotes,
-            '\\' if !in_quotes && matches!(chars.peek(), Some(' ')) => {
-                cur.push(chars.next().unwrap());
+            '\\' if !in_quotes => {
+                let mut bs_count = 1usize;
+                while matches!(chars.peek(), Some('\\')) {
+                    chars.next();
+                    bs_count += 1;
+                }
+                if matches!(chars.peek(), Some(' ')) {
+                    if bs_count % 2 == 1 {
+                        for _ in 0..bs_count / 2 {
+                            cur.push('\\');
+                        }
+                        cur.push(chars.next().unwrap());
+                    } else {
+                        for _ in 0..bs_count / 2 {
+                            cur.push('\\');
+                        }
+                    }
+                } else {
+                    for _ in 0..bs_count {
+                        cur.push('\\');
+                    }
+                }
             }
             c if !in_quotes && c.is_whitespace() => {
                 if !cur.is_empty() {
@@ -147,13 +260,16 @@ fn parse_dep_tokens(rhs: &str) -> Vec<String> {
             c => cur.push(c),
         }
     }
+    if in_quotes {
+        return Err("unclosed quote in dep-info".to_string());
+    }
     if !cur.is_empty() {
         tokens.push(cur);
     }
-    tokens
+    Ok(tokens)
 }
 
-/// Scans every `.d` file in `target_dir`. Fail-closed: returns Err if any walk error or unreadable `.d` occurs.
+/// Scans every `.d` file in `target_dir`. Fail-closed: returns Err if any walk error or unreadable/malformed `.d` occurs.
 fn collect_dep_info_refs(target_dir: &Path) -> Result<HashSet<String>, String> {
     let mut refs = HashSet::new();
     for entry in WalkDir::new(target_dir).follow_links(false) {
@@ -182,7 +298,13 @@ fn collect_dep_info_refs(target_dir: &Path) -> Result<HashSet<String>, String> {
         })?;
         for line in join_dep_continuations(&content) {
             if let Some(rhs) = split_dep_rhs(&line) {
-                for tok in parse_dep_tokens(rhs) {
+                let tokens = parse_dep_tokens(rhs).map_err(|e| {
+                    format!(
+                        "fail-closed dedup abort: malformed dep-info {}: {e}",
+                        entry.path().display()
+                    )
+                })?;
+                for tok in tokens {
                     refs.insert(norm_ref(Path::new(&tok)));
                 }
             }
@@ -211,9 +333,31 @@ fn atomic_replace_hardlink(canonical: &Path, duplicate: &Path) -> std::io::Resul
     let parent = duplicate
         .parent()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no parent dir"))?;
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_link = parent.join(format!(".targone-hl-{}-{seq}", std::process::id()));
-    std::fs::hard_link(canonical, &tmp_link)?;
+    let pid = std::process::id();
+    let mut tmp_link = None;
+    let mut last_err = None;
+    for _ in 0..64 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".targone-hl-{pid}-{seq}"));
+        match std::fs::hard_link(canonical, &candidate) {
+            Ok(()) => {
+                tmp_link = Some(candidate);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let tmp_link = tmp_link.ok_or_else(|| {
+        last_err.unwrap_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "failed to allocate unique temp hardlink name",
+            )
+        })
+    })?;
     if let Err(e) = std::fs::rename(&tmp_link, duplicate) {
         let _ = std::fs::remove_file(&tmp_link);
         return Err(e);
@@ -265,6 +409,7 @@ impl Pass for DedupPass {
         );
 
         let mut seen_fids: HashSet<FileId> = HashSet::new();
+        let mut blocked_fids: HashSet<FileId> = HashSet::new();
         let mut by_size: HashMap<u64, Vec<Candidate>> = HashMap::new();
 
         for profile in &ctx.scan.profiles {
@@ -299,6 +444,7 @@ impl Pass for DedupPass {
                     continue;
                 }
                 if dep_refs.contains(&norm_ref(p)) {
+                    blocked_fids.insert(meta.id);
                     plan.skipped.push(SkippedItem {
                         path: p.to_path_buf(),
                         reason: "referenced by .d dep-info".to_string(),
@@ -318,6 +464,22 @@ impl Pass for DedupPass {
             }
         }
 
+        if !blocked_fids.is_empty() {
+            for group in by_size.values_mut() {
+                group.retain(|cand| {
+                    if blocked_fids.contains(&cand.file_id) {
+                        plan.skipped.push(SkippedItem {
+                            path: cand.path.clone(),
+                            reason: "hardlink sibling of .d dep-info referenced file".to_string(),
+                        });
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+        }
+
         let mut by_partial: HashMap<(u64, [u8; 32]), Vec<Candidate>> = HashMap::new();
         for (sz, group) in by_size {
             if group.len() < 2 {
@@ -331,7 +493,7 @@ impl Pass for DedupPass {
         }
 
         let mut store = IntraTargetStore::default();
-        let mut mtime_store: HashMap<([u8; 32], Option<i128>), PathBuf> = HashMap::new();
+        let mut mtime_store: HashMap<([u8; 32], i128), CanonicalEntry> = HashMap::new();
         for (_, mut group) in by_partial {
             if group.len() < 2 {
                 continue;
@@ -342,37 +504,54 @@ impl Pass for DedupPass {
                     continue;
                 };
                 if cfg.dedup.strict_mtime {
-                    let key = (fh, cand.mtime_ns);
+                    let Some(mtime_ns) = cand.mtime_ns else {
+                        plan.skipped.push(SkippedItem {
+                            path: cand.path,
+                            reason: "missing mtime under strict_mtime".to_string(),
+                        });
+                        continue;
+                    };
+                    let key = (fh, mtime_ns);
+                    let entry = CanonicalEntry {
+                        profile_id: cand.profile_id.clone(),
+                        path: cand.path.clone(),
+                        file_id: cand.file_id,
+                        mtime_ns: Some(mtime_ns),
+                    };
                     if let Some(canon) = mtime_store.get(&key) {
-                        if let Ok(cm) = ctx.probe.file_meta(canon) {
-                            if cm.id != cand.file_id {
-                                plan.actions.push(PlannedAction::Hardlink {
-                                    profile_id: cand.profile_id,
-                                    canonical: canon.clone(),
-                                    duplicate: cand.path,
-                                    saved_bytes: cand.size,
+                        if canon.file_id != cand.file_id {
+                            plan.actions.push(PlannedAction::Hardlink {
+                                profile_id: cand.profile_id,
+                                canonical_profile_id: canon.profile_id.clone(),
+                                canonical: canon.path.clone(),
+                                duplicate: cand.path,
+                                saved_bytes: cand.size,
+                            });
+                        }
+                    } else {
+                        if let Some(other) = store.lookup_or_insert_entry(&fh, entry.clone()) {
+                            if other.mtime_ns != Some(mtime_ns) {
+                                plan.skipped.push(SkippedItem {
+                                    path: cand.path,
+                                    reason: "mtime mismatch under strict_mtime".to_string(),
                                 });
                             }
                         }
-                    } else {
-                        if let Some(other) = store.lookup_or_insert(&fh, &cand.path) {
-                            if let Ok(om) = ctx.probe.file_meta(&other) {
-                                if om.mtime_ns != cand.mtime_ns {
-                                    plan.skipped.push(SkippedItem {
-                                        path: cand.path.clone(),
-                                        reason: "mtime mismatch under strict_mtime".to_string(),
-                                    });
-                                }
-                            }
-                        }
-                        mtime_store.insert(key, cand.path);
+                        mtime_store.insert(key, entry);
                     }
-                } else if let Some(canon) = store.lookup_or_insert(&fh, &cand.path) {
-                    if let Ok(cm) = ctx.probe.file_meta(&canon) {
-                        if cm.id != cand.file_id {
+                } else {
+                    let entry = CanonicalEntry {
+                        profile_id: cand.profile_id.clone(),
+                        path: cand.path.clone(),
+                        file_id: cand.file_id,
+                        mtime_ns: cand.mtime_ns,
+                    };
+                    if let Some(canon) = store.lookup_or_insert_entry(&fh, entry) {
+                        if canon.file_id != cand.file_id {
                             plan.actions.push(PlannedAction::Hardlink {
                                 profile_id: cand.profile_id,
-                                canonical: canon,
+                                canonical_profile_id: canon.profile_id,
+                                canonical: canon.path,
                                 duplicate: cand.path,
                                 saved_bytes: cand.size,
                             });
@@ -396,6 +575,7 @@ impl Pass for DedupPass {
         for action in &plan.actions {
             let PlannedAction::Hardlink {
                 profile_id,
+                canonical_profile_id,
                 canonical,
                 duplicate,
                 saved_bytes,
@@ -403,7 +583,9 @@ impl Pass for DedupPass {
             else {
                 continue;
             };
-            if !ctx.locked_profiles.contains(profile_id) {
+            if !ctx.locked_profiles.contains(profile_id)
+                || !ctx.locked_profiles.contains(canonical_profile_id)
+            {
                 report.skipped.push(SkippedItem {
                     path: duplicate.clone(),
                     reason: "profile locked by active Cargo build".to_string(),
@@ -657,6 +839,204 @@ mod tests {
             .skipped
             .iter()
             .any(|s| s.reason.contains("mtime mismatch under strict_mtime")));
+    }
+
+    #[test]
+    fn dedup_apply_skips_when_canonical_profile_not_locked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path().join("target");
+        let a = t
+            .join("debug")
+            .join("build")
+            .join("pkg")
+            .join("1111111111111111")
+            .join("out")
+            .join("vendor.lib");
+        let b = t
+            .join("release")
+            .join("build")
+            .join("pkg")
+            .join("2222222222222222")
+            .join("out")
+            .join("vendor.lib");
+        std::fs::create_dir_all(a.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(b.parent().unwrap()).unwrap();
+        std::fs::write(&a, vec![3u8; 300_000]).unwrap();
+        std::fs::write(&b, vec![3u8; 300_000]).unwrap();
+
+        let probe = default_probe();
+        let comp = default_compressor();
+        let scan = scan_target(&t, probe.as_ref());
+        let mut cfg = Config::default();
+        cfg.dedup.enabled = true;
+        cfg.dedup.strict_mtime = false;
+        let ctx = ScanContext {
+            scan: &scan,
+            ledger: None,
+            probe: probe.as_ref(),
+            compressor: comp.as_ref(),
+            now: SystemTime::now(),
+            installed_rustc_ids: None,
+            force_legacy: false,
+            drop_old_rustc: false,
+            with_dedup: true,
+        };
+        let plan = DedupPass.plan(&ctx, &cfg);
+        assert_eq!(plan.actions.len(), 1);
+        let dup_profile = plan.actions[0].profile_id().to_string();
+        let mut locked = HashSet::new();
+        locked.insert(dup_profile);
+        let apply_ctx = ApplyContext {
+            target_dir: &t,
+            locked_profiles: &locked,
+            probe: probe.as_ref(),
+            compressor: comp.as_ref(),
+        };
+        let rep = DedupPass.apply(&plan, &apply_ctx);
+        assert_eq!(rep.actions_count, 0);
+        assert_ne!(
+            probe.file_meta(&a).unwrap().id,
+            probe.file_meta(&b).unwrap().id
+        );
+        assert!(rep
+            .skipped
+            .iter()
+            .any(|s| s.reason.contains("profile locked by active Cargo build")));
+    }
+
+    #[test]
+    fn dedup_strict_mtime_skips_missing_mtime() {
+        struct NoMtimeProbe(Box<dyn crate::platform::FsProbe>);
+        impl crate::platform::FsProbe for NoMtimeProbe {
+            fn capabilities(&self, dir: &Path) -> crate::model::FsCapabilities {
+                self.0.capabilities(dir)
+            }
+            fn file_meta(&self, path: &Path) -> std::io::Result<crate::model::FileMeta> {
+                let mut m = self.0.file_meta(path)?;
+                m.mtime = None;
+                m.mtime_ns = None;
+                Ok(m)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path().join("target");
+        let base = t.join("debug").join("build").join("pkg");
+        let a = base.join("1111111111111111").join("out").join("blob.lib");
+        let b = base.join("2222222222222222").join("out").join("blob.lib");
+        std::fs::create_dir_all(a.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(b.parent().unwrap()).unwrap();
+        std::fs::write(&a, vec![8u8; 300_000]).unwrap();
+        std::fs::write(&b, vec![8u8; 300_000]).unwrap();
+
+        let probe = NoMtimeProbe(default_probe());
+        let comp = default_compressor();
+        let scan = scan_target(&t, &probe);
+        let mut cfg = Config::default();
+        cfg.dedup.enabled = true;
+        cfg.dedup.strict_mtime = true;
+        let ctx = ScanContext {
+            scan: &scan,
+            ledger: None,
+            probe: &probe,
+            compressor: comp.as_ref(),
+            now: SystemTime::now(),
+            installed_rustc_ids: None,
+            force_legacy: false,
+            drop_old_rustc: false,
+            with_dedup: true,
+        };
+        let plan = DedupPass.plan(&ctx, &cfg);
+        assert!(plan.actions.is_empty());
+        assert_eq!(
+            plan.skipped
+                .iter()
+                .filter(|s| s.reason.contains("missing mtime under strict_mtime"))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn dedup_dep_info_parser_handles_quotes_escapes_continuations_and_errors() {
+        // Trailing escaped space must NOT be treated as a line continuation.
+        let joined = join_dep_continuations("a: foo\\ \nb: bar");
+        assert_eq!(joined, vec!["a: foo\\ ", "b: bar"]);
+
+        // Quoted Windows LHS with drive colon splits on the colon outside quotes.
+        let rhs = split_dep_rhs(r#"  "C:\my dir\out.d":C:\my dir\dep.lib"#).unwrap();
+        assert_eq!(rhs, r"C:\my dir\dep.lib");
+
+        // `\\ ` before token separator emits literal backslash without swallowing separator.
+        let toks = parse_dep_tokens(r"dir\\ next.lib").unwrap();
+        assert_eq!(toks, vec![r"dir\", "next.lib"]);
+
+        // Unclosed quote fails closed with Err.
+        assert!(parse_dep_tokens(r#""C:\unclosed path"#).is_err());
+
+        // Lexical normalization collapses `.`, `..`, duplicate separators, and `\\?\UNC\`.
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                norm_ref(Path::new(r"\\?\UNC\Server\Share\a\.\b\..\c.lib")),
+                r"\\server\share\a\c.lib"
+            );
+            assert_eq!(
+                norm_ref(Path::new(r"\\?\C:/foo//bar/./baz/../gen.lib")),
+                r"c:\foo\bar\gen.lib"
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                norm_ref(Path::new("/foo//bar/./baz/../gen.lib")),
+                "/foo/bar/gen.lib"
+            );
+        }
+    }
+
+    #[test]
+    fn dedup_blocks_hardlink_sibling_of_dep_info_referenced_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path().join("target");
+        let base = t.join("debug").join("build").join("pkg");
+        // Put the unreferenced sibling in `1111...` so it is visited before `2222...`.
+        let sibling = base.join("1111111111111111").join("out").join("gen.lib");
+        let referenced = base.join("2222222222222222").join("out").join("gen.lib");
+        let third = base.join("3333333333333333").join("out").join("gen.lib");
+        std::fs::create_dir_all(sibling.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(referenced.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(third.parent().unwrap()).unwrap();
+        std::fs::write(&sibling, vec![4u8; 300_000]).unwrap();
+        std::fs::hard_link(&sibling, &referenced).unwrap();
+        std::fs::write(&third, vec![4u8; 300_000]).unwrap();
+
+        let d_file = base.join("2222222222222222").join("out").join("pkg.d");
+        std::fs::write(&d_file, format!("out: {}\n", referenced.display())).unwrap();
+
+        let probe = default_probe();
+        let comp = default_compressor();
+        let scan = scan_target(&t, probe.as_ref());
+        let mut cfg = Config::default();
+        cfg.dedup.enabled = true;
+        cfg.dedup.strict_mtime = false;
+        let ctx = ScanContext {
+            scan: &scan,
+            ledger: None,
+            probe: probe.as_ref(),
+            compressor: comp.as_ref(),
+            now: SystemTime::now(),
+            installed_rustc_ids: None,
+            force_legacy: false,
+            drop_old_rustc: false,
+            with_dedup: true,
+        };
+        let plan = DedupPass.plan(&ctx, &cfg);
+        assert!(plan.actions.is_empty());
+        assert!(plan
+            .skipped
+            .iter()
+            .any(|s| s.reason.contains("hardlink sibling of .d dep-info referenced file")));
     }
 
     #[test]

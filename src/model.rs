@@ -157,6 +157,7 @@ pub enum PlannedAction {
     },
     Hardlink {
         profile_id: String,
+        canonical_profile_id: String,
         canonical: PathBuf,
         duplicate: PathBuf,
         saved_bytes: u64,

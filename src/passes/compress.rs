@@ -99,10 +99,9 @@ impl Pass for CompressPass {
                 let in_incremental =
                     rel_slash.starts_with("incremental/") || rel_slash.contains("/incremental/");
                 if in_incremental {
-                    if let (Some(cutoff), Some(mt)) = (inc_cutoff, meta.mtime) {
-                        if mt > cutoff {
-                            continue;
-                        }
+                    match (inc_cutoff, meta.mtime) {
+                        (Some(cutoff), Some(mt)) if mt <= cutoff => {}
+                        _ => continue,
                     }
                 }
                 plan.actions.push(PlannedAction::Compress {
@@ -148,6 +147,9 @@ impl Pass for CompressPass {
             for chunk in eligible.chunks(chunk_size.max(1)) {
                 let rm = &report_mutex;
                 s.spawn(move || {
+                    let mut local_actions = 0usize;
+                    let mut local_reclaimed = 0u64;
+                    let mut local_skipped: Vec<SkippedItem> = Vec::new();
                     for action in chunk {
                         let PlannedAction::Compress { path, algo, .. } = action else {
                             continue;
@@ -155,7 +157,7 @@ impl Pass for CompressPass {
                         let safe = match ensure_non_symlink_within_target(ctx.target_dir, path) {
                             Ok(p) => p,
                             Err(reason) => {
-                                rm.lock().unwrap().skipped.push(SkippedItem {
+                                local_skipped.push(SkippedItem {
                                     path: path.clone(),
                                     reason,
                                 });
@@ -164,21 +166,23 @@ impl Pass for CompressPass {
                         };
                         match ctx.compressor.compress_file(&safe, *algo) {
                             CompressOutcome::Compressed { before, after } => {
-                                let mut r = rm.lock().unwrap();
-                                r.actions_count += 1;
-                                r.reclaimed_bytes = r
-                                    .reclaimed_bytes
-                                    .saturating_add(before.saturating_sub(after));
+                                local_actions += 1;
+                                local_reclaimed =
+                                    local_reclaimed.saturating_add(before.saturating_sub(after));
                             }
                             CompressOutcome::AlreadyCompressed => {}
                             CompressOutcome::Skipped { reason } => {
-                                rm.lock().unwrap().skipped.push(SkippedItem {
+                                local_skipped.push(SkippedItem {
                                     path: path.clone(),
                                     reason,
                                 });
                             }
                         }
                     }
+                    let mut r = rm.lock().unwrap();
+                    r.actions_count += local_actions;
+                    r.reclaimed_bytes = r.reclaimed_bytes.saturating_add(local_reclaimed);
+                    r.skipped.extend(local_skipped);
                 });
             }
         });
