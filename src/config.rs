@@ -149,6 +149,7 @@ pub struct AutoConfig {
     pub max_size_gb: f64,
     pub min_interval_secs: u64,
     pub lock_wait_secs: u64,
+    pub low_priority: bool,
 }
 
 impl Default for AutoConfig {
@@ -159,6 +160,7 @@ impl Default for AutoConfig {
             max_size_gb: 8.0,
             min_interval_secs: 3600,
             lock_wait_secs: 300,
+            low_priority: true,
         }
     }
 }
@@ -225,6 +227,7 @@ struct PartialAuto {
     max_size_gb: Option<f64>,
     min_interval_secs: Option<u64>,
     lock_wait_secs: Option<u64>,
+    low_priority: Option<bool>,
 }
 
 impl Config {
@@ -305,6 +308,9 @@ impl Config {
             }
             if let Some(v) = a.lock_wait_secs {
                 self.auto.lock_wait_secs = v;
+            }
+            if let Some(v) = a.low_priority {
+                self.auto.low_priority = v;
             }
         }
     }
@@ -599,6 +605,7 @@ mode = "clean"                  # "clean" | "slim"
 max_size_gb = 8.0               # trigger when unique size exceeds threshold
 min_interval_secs = 3600        # cooldown updated only after worker acquires lock and finishes
 lock_wait_secs = 300            # max seconds worker waits for Cargo locks
+low_priority = true             # lower process priority and cap worker to 1 thread in background
 "#
 }
 
@@ -613,7 +620,23 @@ mod tests {
         cfg.merge_partial(parsed);
         assert_eq!(cfg, Config::default());
         assert!(!cfg.dedup.enabled);
+        assert!(cfg.auto.low_priority);
         assert_eq!(cfg.gc.max_idle_days, None);
+    }
+
+    #[test]
+    fn auto_low_priority_can_be_disabled_in_project_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join("targone.toml"), "[auto]\nlow_priority = false\n").unwrap();
+        let loaded = load_config(&ws, None, None, None).unwrap();
+        assert!(!loaded.config.auto.low_priority);
     }
 
     #[test]

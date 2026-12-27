@@ -19,7 +19,6 @@ use crate::passes::gc::{probe_installed_rustc_ids, GcPass};
 use crate::passes::incremental::IncrementalPass;
 use crate::passes::{norm_path_key, ApplyContext, Pass, ScanContext};
 use crate::platform::{default_compressor, default_probe};
-use crate::scanner::scan_target;
 use std::collections::HashSet;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
@@ -31,6 +30,7 @@ pub struct RunOptions {
     pub drop_old_rustc: bool,
     pub with_dedup: bool,
     pub max_size_check_gb: Option<f64>,
+    pub low_priority: bool,
 }
 
 const LOCKED_BY_CARGO_REASON: &str = "profile locked by active Cargo build";
@@ -104,7 +104,8 @@ pub fn plan_pipeline(
     let probe = default_probe();
     let compressor = default_compressor();
     let caps = probe.capabilities(target_dir);
-    let scan = scan_target(target_dir, probe.as_ref());
+    let max_threads = opts.low_priority.then_some(1);
+    let scan = scanner::scan_target_with_threads(target_dir, probe.as_ref(), max_threads);
     let ledger = ledger::load_entries(target_dir);
     let installed_rustc_ids = if ledger.is_some() {
         probe_installed_rustc_ids()
@@ -213,7 +214,8 @@ fn run_pipeline_locked(
             );
         }
         Ok(Some(threshold)) => {
-            let before = scanner::measure_snapshot(target_dir, probe.as_ref());
+            let max_threads = opts.low_priority.then_some(1);
+            let before = scanner::measure_snapshot_with_threads(target_dir, probe.as_ref(), max_threads);
             if before.unique_logical_bytes < threshold {
                 let caps = probe.capabilities(target_dir);
                 return (
@@ -321,7 +323,8 @@ fn run_pipeline_locked(
     let after = if total_actions == 0 {
         before
     } else {
-        scanner::measure_snapshot(target_dir, probe.as_ref())
+        let max_threads = opts.low_priority.then_some(1);
+        scanner::measure_snapshot_with_threads(target_dir, probe.as_ref(), max_threads)
     };
     let reclaimed_bytes = before.allocated_bytes.saturating_sub(after.allocated_bytes);
 
@@ -386,17 +389,26 @@ pub fn run_auto_worker(target_dir: &Path, mode: Mode, cfg: &Config) -> i32 {
         std::thread::sleep(Duration::from_millis(250));
     };
 
+    if cfg.auto.low_priority {
+        let _ = platform::lower_current_process_priority();
+    }
+    let mut worker_cfg = cfg.clone();
+    if worker_cfg.auto.low_priority {
+        worker_cfg.compress.threads = 1;
+    }
+
     let opts = RunOptions {
         dry_run: false,
         force_legacy: false,
         drop_old_rustc: false,
-        with_dedup: cfg.dedup.enabled,
-        max_size_check_gb: Some(cfg.auto.max_size_gb),
+        with_dedup: worker_cfg.dedup.enabled,
+        max_size_check_gb: Some(worker_cfg.auto.max_size_gb),
+        low_priority: worker_cfg.auto.low_priority,
     };
     let (_report, had_lock_skip) = run_pipeline_locked(
         target_dir,
         mode,
-        cfg,
+        &worker_cfg,
         &opts,
         Some(prelocked),
         Some(&worker_guard),

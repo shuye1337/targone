@@ -1,15 +1,15 @@
-# targone
+# Targone
 
-Rust 项目的 `target/` 目录用久了很容易涨到几十 GB。`targone` 用来清理和压缩它：不用改 `rustc`，不让现有构建缓存失效，处理完后 `cargo`、`rustc` 和 IDE 都能直接读取。
+Rust 项目 `target/` 目录用久了很容易涨到几十 GB。用 **Targone** 给它瘦个身！不用改 `rustc`，不会让现有构建缓存失效，处理完后 `cargo`、`rustc` 和 IDE 都能直接读取。
 
 工具提供两档：
 
 - `clean`（清理）：删掉过期的构建产物和多余的增量缓存，不动保留下来的文件。
-- `slim`（瘦身）：先做清理，再用系统透明压缩（目前支持 Windows NTFS）压小活跃产物。如果分区或系统不支持，会自动跳过这一步。
+- `slim`（瘦身）：先做清理，再用系统透明压缩（目前支持 Windows NTFS）压小活跃产物。
 
 ## 实测效果
 
-在一个同时留有 Rust `1.95.0` 旧产物和 `1.101.0` 新产物的中型桌面项目（44,118 个文件，Windows NTFS）上实测：
+在一个同时留有 Rust 1.95.0 旧产物和 1.101.0 新产物的中型桌面项目（`44,118` 个文件，Windows NTFS）上实测：
 
 | 阶段 | 实际磁盘占用 | 耗时 | 随后 `cargo build` |
 | --- | ---: | ---: | --- |
@@ -18,7 +18,7 @@ Rust 项目的 `target/` 目录用久了很容易涨到几十 GB。`targone` 用
 | 执行 `targone slim --yes` | 2.44 GiB（-3.45 GiB） | 9.9 s | 0 个 crate 重编 |
 | 再次执行 `targone slim --yes` | 2.44 GiB（未重复压缩） | 1.2 s | — |
 
-清理前的只读盘点在热缓存下用时约 2.5～2.8 秒。
+（清理前建立索引在热缓存下耗时约 2.5～2.8 秒。）
 
 ## 安装
 
@@ -91,6 +91,7 @@ mode = "clean"                  # "clean" | "slim"
 max_size_gb = 8.0               # 超过这个体积才执行
 min_interval_secs = 3600        # 两次自动运行的最短间隔
 lock_wait_secs = 300            # 等待当前编译结束的最长秒数
+low_priority = true             # 后台自动运行时降低进程优先级并限制为单线程，减少前台卡顿
 ```
 
 参数优先级：命令行参数 > 项目 `targone.toml`（或 `--config` 指定文件）> 全局配置 > 默认值。支持 `--json` 输出结构化结果，方便脚本调用。
@@ -114,9 +115,9 @@ rustc-wrapper = "targone-wrap"
 
 ## 注意事项
 
-- **平台支持**：v1 的透明压缩目前只支持 Windows NTFS；Linux 和 macOS 可以正常用 `status` 和 `clean`，跑 `slim` 会跳过压缩并给出提示。
+- **平台支持**：透明压缩目前只支持 Windows NTFS；Linux 和 macOS 可以正常用 `clean`，跑 `slim` 不会进行压缩。
 - **不会和编译撞车**：执行前会检查 Cargo 锁文件，发现正在编译或检查时会自动跳过对应目录。
-- **硬链接去重默认关闭**：实测同一个 `target/` 里能额外去重的重复文件不到 1%（Cargo 自身已经硬链接了一批产物），且硬链接共享同一个文件实体有一定副作用，因此默认不开；需要的话可以加 `--with-dedup` 或在配置中开启。
+- **硬链接去重默认关闭**：实测同一个 `target/` 里能额外去重的重复文件不到 1%；且硬链接共享同一个文件实体有一定副作用，因此默认不开；需要的话可以加 `--with-dedup` 或在配置中启用。
 - **保留范围**：默认不会删掉当前工具链里长期未修改的活跃依赖，也不会删掉与 `.rlib` 成对的 `.rmeta`。
 - **其他常用参数**：`--target-dir <path>`（指定目标目录）、`--verbose`（列出完整待处理路径）、`--force-legacy` / `--drop-old-rustc`（忽略宽限期立即清理旧布局或旧工具链产物）、`--max-size-check <gb>`（仅在超过阈值时执行）。
 
@@ -126,5 +127,3 @@ rustc-wrapper = "targone-wrap"
 cargo test --offline
 cargo build --offline --release
 ```
-
-设计细节与实现方案见 [docs/specs/2026-12-26-targone-design.md](docs/specs/2026-12-26-targone-design.md) 和 [docs/plans/2026-12-26-targone-v1.md](docs/plans/2026-12-26-targone-v1.md)。

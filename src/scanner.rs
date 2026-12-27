@@ -296,12 +296,19 @@ impl SnapshotCollector {
     }
 
     fn flush(&mut self, probe: &dyn FsProbe) {
+        self.flush_with_threads(probe, None);
+    }
+
+    fn flush_with_threads(&mut self, probe: &dyn FsProbe, max_threads: Option<usize>) {
         let unprobed = std::mem::take(&mut self.pending);
         self.queued.clear();
         if unprobed.is_empty() {
             return;
         }
-        let threads = probe_worker_count().min(unprobed.len());
+        let threads = max_threads
+            .filter(|&n| n > 0)
+            .unwrap_or_else(probe_worker_count)
+            .min(unprobed.len());
         let results: Vec<(PathBuf, Option<FileMeta>)> = if unprobed.len() < 64 || threads <= 1 {
             unprobed
                 .into_iter()
@@ -867,13 +874,29 @@ pub fn scan_profile(profile_id: String, dir: PathBuf, probe: &dyn FsProbe) -> Pr
 }
 
 pub fn measure_snapshot(target_dir: &Path, probe: &dyn FsProbe) -> SizeSnapshot {
+    measure_snapshot_with_threads(target_dir, probe, None)
+}
+
+pub fn measure_snapshot_with_threads(
+    target_dir: &Path,
+    probe: &dyn FsProbe,
+    max_threads: Option<usize>,
+) -> SizeSnapshot {
     let mut collector = SnapshotCollector::default();
     collector.queue_remaining(target_dir);
-    collector.flush(probe);
+    collector.flush_with_threads(probe, max_threads);
     collector.snapshot
 }
 
 pub fn scan_target(target_dir: &Path, probe: &dyn FsProbe) -> TargetScan {
+    scan_target_with_threads(target_dir, probe, None)
+}
+
+pub fn scan_target_with_threads(
+    target_dir: &Path,
+    probe: &dyn FsProbe,
+    max_threads: Option<usize>,
+) -> TargetScan {
     let mut collector = SnapshotCollector::default();
     let pending_profiles: Vec<PendingProfile> = discover_profile_dirs(target_dir)
         .into_iter()
@@ -881,7 +904,7 @@ pub fn scan_target(target_dir: &Path, probe: &dyn FsProbe) -> TargetScan {
         .collect();
 
     collector.queue_remaining(target_dir);
-    collector.flush(probe);
+    collector.flush_with_threads(probe, max_threads);
 
     let profiles: Vec<ProfileScan> = pending_profiles
         .into_iter()

@@ -27,6 +27,7 @@ const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x0000_0200;
 const FILE_ATTRIBUTE_COMPRESSED: u32 = 0x0000_0800;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 
 type Handle = *mut std::ffi::c_void;
 
@@ -89,6 +90,10 @@ extern "system" {
         bytes_returned: *mut u32,
         overlapped: *mut std::ffi::c_void,
     ) -> i32;
+    fn GetCurrentProcess() -> Handle;
+    fn SetPriorityClass(process: Handle, priority_class: u32) -> i32;
+    #[cfg(test)]
+    fn GetPriorityClass(process: Handle) -> u32;
 }
 
 pub struct WindowsPlatform;
@@ -394,6 +399,10 @@ pub fn configure_detached(cmd: &mut Command) {
         .stderr(Stdio::null());
 }
 
+pub fn lower_current_process_priority() -> bool {
+    unsafe { SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS) != 0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -449,6 +458,20 @@ mod tests {
             probe.compress_file(&file, CompressionAlgo::Xpress8k),
             CompressOutcome::AlreadyCompressed
         );
+    }
+
+    #[test]
+    fn lower_current_process_priority_sets_below_normal_and_restores() {
+        let orig = unsafe { GetPriorityClass(GetCurrentProcess()) };
+        assert_ne!(orig, 0);
+        assert!(lower_current_process_priority());
+        assert_eq!(
+            unsafe { GetPriorityClass(GetCurrentProcess()) },
+            BELOW_NORMAL_PRIORITY_CLASS
+        );
+        unsafe {
+            SetPriorityClass(GetCurrentProcess(), orig);
+        }
     }
 
     #[test]

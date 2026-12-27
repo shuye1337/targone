@@ -52,8 +52,18 @@ impl Compressor for UnixPlatform {
     }
 }
 
+extern "C" {
+    fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+}
+
+const PRIO_PROCESS: i32 = 0;
+
 pub fn configure_detached(cmd: &mut Command) {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+}
+
+pub fn lower_current_process_priority() -> bool {
+    unsafe { setpriority(PRIO_PROCESS, 0, 10) == 0 }
 }

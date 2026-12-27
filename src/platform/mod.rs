@@ -63,3 +63,16 @@ pub fn configure_detached(cmd: &mut Command) {
     #[cfg(unix)]
     unix::configure_detached(cmd);
 }
+
+/// Lowers the current process scheduling priority to reduce foreground impact.
+/// Returns `true` if the OS accepted the priority change.
+pub fn lower_current_process_priority() -> bool {
+    #[cfg(windows)]
+    {
+        windows::lower_current_process_priority()
+    }
+    #[cfg(unix)]
+    {
+        unix::lower_current_process_priority()
+    }
+}

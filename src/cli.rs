@@ -335,6 +335,7 @@ pub fn run_cli(raw_args: Vec<String>) -> i32 {
             drop_old_rustc: flags.drop_old_rustc,
             with_dedup: flags.with_dedup,
             max_size_check_gb: None,
+            low_priority: false,
         };
         let (scan, caps, plans) = plan_pipeline(&target_dir, Mode::Slim, &loaded.config, &opts);
         if flags.json {
@@ -367,6 +368,7 @@ pub fn run_cli(raw_args: Vec<String>) -> i32 {
         drop_old_rustc: flags.drop_old_rustc,
         with_dedup: flags.with_dedup,
         max_size_check_gb: flags.max_size_check,
+        low_priority: false,
     };
 
     if !flags.dry_run && !flags.yes && !flags.quiet && !flags.json && is_terminal_stdin() {
