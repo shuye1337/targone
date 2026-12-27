@@ -173,7 +173,11 @@ fn is_wof_backed(file: &File) -> Result<bool, i32> {
         return Ok(true);
     }
     let code = io::Error::last_os_error().raw_os_error().unwrap_or(0);
-    if code == ERROR_OBJECT_NOT_EXTERNALLY_BACKED {
+    if code == ERROR_OBJECT_NOT_EXTERNALLY_BACKED || code == ERROR_INVALID_FUNCTION {
+        // On some NTFS volumes where WOF has not yet attached (e.g. secondary drives
+        // like D:\), FSCTL_GET_EXTERNAL_BACKING returns ERROR_INVALID_FUNCTION (1) on
+        // uncompressed files, while FSCTL_SET_EXTERNAL_BACKING succeeds (and subsequent
+        // GET calls return Ok(true)). Truly unsupported volumes still fail SET with err=1.
         Ok(false)
     } else if code == ERROR_MORE_DATA {
         Ok(true)
