@@ -213,7 +213,7 @@ pub fn compact_if_over(target_dir: &Path, threshold: u64) -> std::io::Result<boo
     compact_if_over_with_worker_guard(target_dir, threshold, None)
 }
 
-pub fn compact_if_over_with_worker_guard(
+pub(crate) fn compact_if_over_with_worker_guard(
     target_dir: &Path,
     threshold: u64,
     worker_guard: Option<&WorkerLockGuard>,
@@ -281,7 +281,7 @@ pub fn compact_if_needed(target_dir: &Path) -> std::io::Result<bool> {
     compact_if_over(target_dir, COMPACT_THRESHOLD_BYTES)
 }
 
-pub fn compact_if_needed_with_worker_guard(
+pub(crate) fn compact_if_needed_with_worker_guard(
     target_dir: &Path,
     worker_guard: Option<&WorkerLockGuard>,
 ) -> std::io::Result<bool> {

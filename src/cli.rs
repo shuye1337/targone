@@ -149,6 +149,29 @@ fn print_plans(plans: &[PassPlan], verbose: bool) {
     }
 }
 
+fn build_status_json(
+    target_dir: &Path,
+    scan: &crate::scanner::TargetScan,
+    caps: &crate::model::FsCapabilities,
+    plans: &[PassPlan],
+) -> serde_json::Value {
+    serde_json::json!({
+        "schema_version": 1,
+        "target_dir": target_dir,
+        "layout": scan.layout,
+        "capabilities": caps,
+        "snapshot": scan.snapshot,
+        "profiles": scan.profiles.iter().map(|p| serde_json::json!({
+            "profile_id": p.profile_id,
+            "layout": p.layout,
+            "v2_units": p.v2_units.len(),
+            "legacy_items": p.legacy_items.len(),
+            "incremental_dirs": p.incremental_dirs.len(),
+        })).collect::<Vec<_>>(),
+        "estimated_passes": plans,
+    })
+}
+
 fn confirm_tty(plans: &[PassPlan]) -> bool {
     let total: usize = plans.iter().map(|p| p.actions.len()).sum();
     if total == 0 {
@@ -242,6 +265,10 @@ pub fn run_cli(raw_args: Vec<String>) -> i32 {
             return 1;
         }
     };
+    if flags.auto_worker && (matches!(cmd, "status" | "init") || flags.dry_run || flags.json) {
+        eprintln!("error: --auto-worker cannot be combined with {cmd}, --dry-run, or --json");
+        return 1;
+    }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     if cmd == "init" {
         return handle_init(&flags, &cwd);
@@ -311,21 +338,7 @@ pub fn run_cli(raw_args: Vec<String>) -> i32 {
         };
         let (scan, caps, plans) = plan_pipeline(&target_dir, Mode::Slim, &loaded.config, &opts);
         if flags.json {
-            let val = serde_json::json!({
-                "schema_version": 1,
-                "target_dir": target_dir,
-                "layout": scan.layout,
-                "capabilities": caps,
-                "snapshot": scan.snapshot,
-                "profiles": scan.profiles.iter().map(|p| serde_json::json!({
-                    "profile_id": p.profile_id,
-                    "layout": p.layout,
-                    "v2_units": p.v2_units.len(),
-                    "legacy_items": p.legacy_items.len(),
-                    "incremental_dirs": p.incremental_dirs.len(),
-                })).collect::<Vec<_>>(),
-                "estimated_passes": plans,
-            });
+            let val = build_status_json(&target_dir, &scan, &caps, &plans);
             println!("{}", serde_json::to_string_pretty(&val).unwrap());
         } else {
             println!(
@@ -399,6 +412,9 @@ pub fn run_cli(raw_args: Vec<String>) -> i32 {
                     p.skipped.len(),
                     p.elapsed_ms
                 );
+                for w in &p.warnings {
+                    println!("    warning: {w}");
+                }
             }
         }
     }
@@ -519,5 +535,74 @@ mod tests {
         std::fs::write(&cfg_path, "# custom\n").unwrap();
         assert_eq!(handle_init(&flags, tmp.path()), 1);
         assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), "# custom\n");
+    }
+
+    #[test]
+    fn run_cli_rejects_incompatible_auto_worker_flags() {
+        assert_eq!(run_cli(s(&["targone", "status", "--auto-worker"])), 1);
+        assert_eq!(run_cli(s(&["targone", "init", "--auto-worker"])), 1);
+        assert_eq!(
+            run_cli(s(&["targone", "clean", "--dry-run", "--auto-worker"])),
+            1
+        );
+        assert_eq!(
+            run_cli(s(&["targone", "slim", "--json", "--auto-worker"])),
+            1
+        );
+    }
+
+    #[test]
+    fn status_json_and_slim_dry_run_json_have_schema_version_one_and_zero_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        let deps = target.join("debug").join("deps");
+        std::fs::create_dir_all(&deps).unwrap();
+        std::fs::write(deps.join("dummy.rlib"), b"hello").unwrap();
+
+        let target_str = target.to_string_lossy().to_string();
+        assert_eq!(
+            run_cli(s(&["targone", "status", "--target-dir", &target_str, "--json"])),
+            0
+        );
+        let (scan, caps, plans) = plan_pipeline(
+            &target,
+            Mode::Slim,
+            &crate::config::Config::default(),
+            &RunOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        );
+        let status_val = build_status_json(&target, &scan, &caps, &plans);
+        assert_eq!(status_val["schema_version"], 1);
+
+        assert_eq!(
+            run_cli(s(&[
+                "targone",
+                "slim",
+                "--target-dir",
+                &target_str,
+                "--dry-run",
+                "--json"
+            ])),
+            0
+        );
+        let rep = run_pipeline(
+            &target,
+            Mode::Slim,
+            &crate::config::Config::default(),
+            &RunOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        );
+        let slim_val = serde_json::to_value(&rep).unwrap();
+        assert_eq!(slim_val["schema_version"], 1);
+        assert_eq!(slim_val["dry_run"], true);
+
+        assert!(!target.join(".targone").exists());
+        for lock_name in crate::lock::CARGO_LOCK_FILES {
+            assert!(!target.join("debug").join(lock_name).exists());
+        }
     }
 }

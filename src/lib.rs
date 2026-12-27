@@ -11,7 +11,7 @@ pub mod wrapper;
 use crate::config::Config;
 use crate::lock::{ProfileLockGuard, WorkerLockGuard};
 use crate::model::{
-    summarize_categories, AggregateReport, Mode, PassPlan, PassReport, PlannedAction, SkippedItem,
+    summarize_categories, AggregateReport, Mode, PassPlan, PassReport, SkippedItem,
 };
 use crate::passes::compress::CompressPass;
 use crate::passes::dedup::DedupPass;
@@ -32,6 +32,8 @@ pub struct RunOptions {
     pub with_dedup: bool,
     pub max_size_check_gb: Option<f64>,
 }
+
+const LOCKED_BY_CARGO_REASON: &str = "profile locked by active Cargo build";
 
 type PrelockedProfiles = (Vec<ProfileLockGuard>, HashSet<String>);
 
@@ -134,7 +136,7 @@ pub fn run_pipeline(
     cfg: &Config,
     opts: &RunOptions,
 ) -> AggregateReport {
-    run_pipeline_locked(target_dir, mode, cfg, opts, None, None)
+    run_pipeline_locked(target_dir, mode, cfg, opts, None, None).0
 }
 
 fn run_pipeline_locked(
@@ -144,7 +146,7 @@ fn run_pipeline_locked(
     opts: &RunOptions,
     prelocked: Option<PrelockedProfiles>,
     worker_guard: Option<&WorkerLockGuard>,
-) -> AggregateReport {
+) -> (AggregateReport, bool) {
     let start = Instant::now();
     let probe = default_probe();
     let compressor = default_compressor();
@@ -164,45 +166,54 @@ fn run_pipeline_locked(
                 elapsed_ms: 0,
             })
             .collect();
-        return AggregateReport {
-            schema_version: 1,
-            target_dir: target_dir.to_path_buf(),
-            mode,
-            dry_run: true,
-            layout: scan.layout,
-            capabilities: caps,
-            before,
-            after: before,
-            reclaimed_bytes: 0,
-            elapsed_ms: start.elapsed().as_millis() as u64,
-            passes,
-        };
+        return (
+            AggregateReport {
+                schema_version: 1,
+                target_dir: target_dir.to_path_buf(),
+                mode,
+                dry_run: true,
+                layout: scan.layout,
+                capabilities: caps,
+                before,
+                after: before,
+                reclaimed_bytes: 0,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+                passes,
+            },
+            false,
+        );
     }
 
     match validate_max_size_gb(opts.max_size_check_gb) {
         Err(msg) => {
-            return skipped_profile_report(
-                target_dir,
-                mode,
-                scan.layout,
-                caps,
-                before,
-                start.elapsed().as_millis() as u64,
-                msg,
+            return (
+                skipped_profile_report(
+                    target_dir,
+                    mode,
+                    scan.layout,
+                    caps,
+                    before,
+                    start.elapsed().as_millis() as u64,
+                    msg,
+                ),
+                false,
             );
         }
         Ok(Some(threshold)) if before.unique_logical_bytes < threshold => {
-            return skipped_profile_report(
-                target_dir,
-                mode,
-                scan.layout,
-                caps,
-                before,
-                start.elapsed().as_millis() as u64,
-                format!(
-                    "skipped: unique size {} B below threshold {} B",
-                    before.unique_logical_bytes, threshold
+            return (
+                skipped_profile_report(
+                    target_dir,
+                    mode,
+                    scan.layout,
+                    caps,
+                    before,
+                    start.elapsed().as_millis() as u64,
+                    format!(
+                        "skipped: unique size {} B below threshold {} B",
+                        before.unique_logical_bytes, threshold
+                    ),
                 ),
+                false,
             );
         }
         Ok(_) => {}
@@ -221,7 +232,7 @@ fn run_pipeline_locked(
                         p.profile_id.clone(),
                         SkippedItem {
                             path: p.dir.clone(),
-                            reason: "profile locked by active Cargo build".to_string(),
+                            reason: LOCKED_BY_CARGO_REASON.to_string(),
                         },
                     ));
                 }
@@ -240,7 +251,7 @@ fn run_pipeline_locked(
                         p.profile_id.clone(),
                         SkippedItem {
                             path: p.dir.clone(),
-                            reason: "profile locked by active Cargo build".to_string(),
+                            reason: LOCKED_BY_CARGO_REASON.to_string(),
                         },
                     )),
                     Err(e) => lock_skips.push((
@@ -255,6 +266,7 @@ fn run_pipeline_locked(
         }
     }
 
+    let had_lock_skip = !lock_skips.is_empty();
     let apply_ctx = ApplyContext {
         target_dir,
         locked_profiles: &locked_profiles,
@@ -265,23 +277,16 @@ fn run_pipeline_locked(
     let mut pass_reports = Vec::new();
     for (pass, plan) in pass_impls.into_iter().zip(plans.iter()) {
         let mut rep = pass.apply(plan, &apply_ctx);
-        let mut recorded_lock_profiles: HashSet<&str> = HashSet::new();
-        for a in &plan.actions {
-            if !locked_profiles.contains(a.profile_id()) {
-                recorded_lock_profiles.insert(a.profile_id());
-            }
-            if let PlannedAction::Hardlink {
-                canonical_profile_id,
-                ..
-            } = a
-            {
-                if !locked_profiles.contains(canonical_profile_id.as_str()) {
-                    recorded_lock_profiles.insert(canonical_profile_id.as_str());
-                }
-            }
-        }
+        let recorded_lock_profiles: HashSet<&str> = plan
+            .actions
+            .iter()
+            .map(|a| a.profile_id())
+            .filter(|pid| !locked_profiles.contains(*pid))
+            .collect();
         for (pid, skip) in &lock_skips {
-            if !recorded_lock_profiles.contains(pid.as_str()) {
+            let already_recorded = skip.reason == LOCKED_BY_CARGO_REASON
+                && recorded_lock_profiles.contains(pid.as_str());
+            if !already_recorded {
                 rep.skipped.push(skip.clone());
             }
         }
@@ -293,19 +298,22 @@ fn run_pipeline_locked(
     let after = scanner::measure_snapshot(target_dir, probe.as_ref());
     let reclaimed_bytes = before.allocated_bytes.saturating_sub(after.allocated_bytes);
 
-    AggregateReport {
-        schema_version: 1,
-        target_dir: target_dir.to_path_buf(),
-        mode,
-        dry_run: false,
-        layout: scan.layout,
-        capabilities: caps,
-        before,
-        after,
-        reclaimed_bytes,
-        elapsed_ms: start.elapsed().as_millis() as u64,
-        passes: pass_reports,
-    }
+    (
+        AggregateReport {
+            schema_version: 1,
+            target_dir: target_dir.to_path_buf(),
+            mode,
+            dry_run: false,
+            layout: scan.layout,
+            capabilities: caps,
+            before,
+            after,
+            reclaimed_bytes,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+            passes: pass_reports,
+        },
+        had_lock_skip,
+    )
 }
 
 /// Detached background worker invoked by `targone-wrap --auto-worker`.
@@ -334,10 +342,11 @@ pub fn run_auto_worker(target_dir: &Path, mode: Mode, cfg: &Config) -> i32 {
                     locked_profiles.insert(pid.clone());
                     guards.push(g);
                 }
-                Ok(None) | Err(_) => {
+                Ok(None) => {
                     all_locked = false;
                     break;
                 }
+                Err(_) => return 0,
             }
         }
         if all_locked {
@@ -357,7 +366,7 @@ pub fn run_auto_worker(target_dir: &Path, mode: Mode, cfg: &Config) -> i32 {
         with_dedup: cfg.dedup.enabled,
         max_size_check_gb: Some(cfg.auto.max_size_gb),
     };
-    let _ = run_pipeline_locked(
+    let (_report, had_lock_skip) = run_pipeline_locked(
         target_dir,
         mode,
         cfg,
@@ -365,7 +374,9 @@ pub fn run_auto_worker(target_dir: &Path, mode: Mode, cfg: &Config) -> i32 {
         Some(prelocked),
         Some(&worker_guard),
     );
-    let _ = ledger::write_last_auto_run_atomic(target_dir, ledger::now_unix_secs());
+    if !had_lock_skip {
+        let _ = ledger::write_last_auto_run_atomic(target_dir, ledger::now_unix_secs());
+    }
     0
 }
 
@@ -495,5 +506,36 @@ mod tests {
             !ledger::last_auto_run_path(&target).exists(),
             "last-auto-run must not be written on lock-wait timeout"
         );
+    }
+
+    #[test]
+    fn run_auto_worker_happy_path_writes_last_auto_run_and_respects_cooldown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        let debug_deps = target.join("debug").join("deps");
+        std::fs::create_dir_all(&debug_deps).unwrap();
+        std::fs::write(debug_deps.join("foo.rlib"), b"data").unwrap();
+
+        let mut cfg = Config::default();
+        cfg.auto.min_interval_secs = 3600;
+        cfg.auto.lock_wait_secs = 0;
+        cfg.auto.max_size_gb = 1.0;
+
+        let code = run_auto_worker(&target, Mode::Clean, &cfg);
+        assert_eq!(code, 0);
+        assert!(ledger::read_last_auto_run(&target).is_some());
+
+        // Set a future timestamp and add a second profile; cooldown must skip without touching it.
+        let future_ts = ledger::now_unix_secs() + 100;
+        ledger::write_last_auto_run_atomic(&target, future_ts).unwrap();
+        let release_dir = target.join("release");
+        std::fs::create_dir_all(release_dir.join("deps")).unwrap();
+
+        let code2 = run_auto_worker(&target, Mode::Clean, &cfg);
+        assert_eq!(code2, 0);
+        assert_eq!(ledger::read_last_auto_run(&target), Some(future_ts));
+        for lock_name in CARGO_LOCK_FILES {
+            assert!(!release_dir.join(lock_name).exists());
+        }
     }
 }
