@@ -134,7 +134,7 @@ pub fn run_pipeline(
     cfg: &Config,
     opts: &RunOptions,
 ) -> AggregateReport {
-    run_pipeline_locked(target_dir, mode, cfg, opts, None)
+    run_pipeline_locked(target_dir, mode, cfg, opts, None, None)
 }
 
 fn run_pipeline_locked(
@@ -143,6 +143,7 @@ fn run_pipeline_locked(
     cfg: &Config,
     opts: &RunOptions,
     prelocked: Option<PrelockedProfiles>,
+    worker_guard: Option<&WorkerLockGuard>,
 ) -> AggregateReport {
     let start = Instant::now();
     let probe = default_probe();
@@ -288,7 +289,7 @@ fn run_pipeline_locked(
     }
 
     drop(guards);
-    let _ = ledger::compact_if_needed(target_dir);
+    let _ = ledger::compact_if_needed_with_worker_guard(target_dir, worker_guard);
     let after = scanner::measure_snapshot(target_dir, probe.as_ref());
     let reclaimed_bytes = before.allocated_bytes.saturating_sub(after.allocated_bytes);
 
@@ -311,7 +312,7 @@ fn run_pipeline_locked(
 /// Holds acquired Cargo profile locks straight into `run_pipeline_locked` (no release gap).
 /// Only writes `last-auto-run` after acquiring Cargo locks and finishing evaluation/execution.
 pub fn run_auto_worker(target_dir: &Path, mode: Mode, cfg: &Config) -> i32 {
-    let Ok(Some(_worker_guard)) = WorkerLockGuard::try_acquire(target_dir) else {
+    let Ok(Some(worker_guard)) = WorkerLockGuard::try_acquire(target_dir) else {
         return 0;
     };
     let now = ledger::now_unix_secs();
@@ -356,7 +357,14 @@ pub fn run_auto_worker(target_dir: &Path, mode: Mode, cfg: &Config) -> i32 {
         with_dedup: cfg.dedup.enabled,
         max_size_check_gb: Some(cfg.auto.max_size_gb),
     };
-    let _ = run_pipeline_locked(target_dir, mode, cfg, &opts, Some(prelocked));
+    let _ = run_pipeline_locked(
+        target_dir,
+        mode,
+        cfg,
+        &opts,
+        Some(prelocked),
+        Some(&worker_guard),
+    );
     let _ = ledger::write_last_auto_run_atomic(target_dir, ledger::now_unix_secs());
     0
 }

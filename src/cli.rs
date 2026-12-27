@@ -228,6 +228,11 @@ pub fn run_cli(raw_args: Vec<String>) -> i32 {
         print_usage();
         return 0;
     }
+    if !matches!(cmd, "init" | "status" | "clean" | "slim") {
+        eprintln!("error: unknown command '{cmd}'");
+        print_usage();
+        return 1;
+    }
 
     let flags = match parse_flags(&args[2..]) {
         Ok(f) => f,
@@ -480,6 +485,11 @@ mod tests {
             normalize_args(s(&["targone", "targone"])),
             s(&["targone"])
         );
+    }
+
+    #[test]
+    fn run_cli_rejects_unknown_command_before_config_resolution() {
+        assert_eq!(run_cli(s(&["targone", "bogus"])), 1);
     }
 
     #[test]

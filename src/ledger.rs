@@ -210,12 +210,24 @@ fn ledger_exceeds_threshold(path: &Path, threshold: u64) -> std::io::Result<bool
 }
 
 pub fn compact_if_over(target_dir: &Path, threshold: u64) -> std::io::Result<bool> {
+    compact_if_over_with_worker_guard(target_dir, threshold, None)
+}
+
+pub fn compact_if_over_with_worker_guard(
+    target_dir: &Path,
+    threshold: u64,
+    worker_guard: Option<&WorkerLockGuard>,
+) -> std::io::Result<bool> {
     let path = ledger_path(target_dir);
     if !ledger_exceeds_threshold(&path, threshold)? {
         return Ok(false);
     }
-    let Some(_guard) = WorkerLockGuard::try_acquire(target_dir)? else {
-        return Ok(false);
+    let _owned_guard = match worker_guard {
+        Some(_) => None,
+        None => match WorkerLockGuard::try_acquire(target_dir)? {
+            Some(g) => Some(g),
+            None => return Ok(false),
+        },
     };
     if !ledger_exceeds_threshold(&path, threshold)? {
         return Ok(false);
@@ -267,6 +279,13 @@ pub fn compact_if_over(target_dir: &Path, threshold: u64) -> std::io::Result<boo
 
 pub fn compact_if_needed(target_dir: &Path) -> std::io::Result<bool> {
     compact_if_over(target_dir, COMPACT_THRESHOLD_BYTES)
+}
+
+pub fn compact_if_needed_with_worker_guard(
+    target_dir: &Path,
+    worker_guard: Option<&WorkerLockGuard>,
+) -> std::io::Result<bool> {
+    compact_if_over_with_worker_guard(target_dir, COMPACT_THRESHOLD_BYTES, worker_guard)
 }
 
 pub fn parse_rustc_vv(stdout: &str) -> String {
@@ -540,6 +559,37 @@ mod tests {
 
         // Unlocked and over threshold -> compacts
         assert!(compact_if_over(tmp.path(), 0).unwrap());
+        assert!(!has_temp_files(&targone_dir(tmp.path())));
+    }
+
+    #[test]
+    fn compact_if_needed_with_worker_guard_compacts_without_self_contention() {
+        let tmp = tempfile::tempdir().unwrap();
+        let entry_old = sample_entry(10, Some("u1"), "demo", "demo");
+        let entry_new = sample_entry(20, Some("u1"), "demo", "demo");
+        append_entry(tmp.path(), &entry_old).unwrap();
+        append_entry(tmp.path(), &entry_new).unwrap();
+        // Pad with blank lines so the file exceeds COMPACT_THRESHOLD_BYTES.
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(ledger_path(tmp.path()))
+            .unwrap();
+        let pad = vec![b'\n'; (COMPACT_THRESHOLD_BYTES as usize) + 16];
+        f.write_all(&pad).unwrap();
+        drop(f);
+
+        let worker_guard = WorkerLockGuard::try_acquire(tmp.path()).unwrap().unwrap();
+        // Still respects an active ledger lock even when worker_guard is supplied.
+        let ledger_lock = open_lock_file(&ledger_lock_path(tmp.path())).unwrap();
+        ledger_lock.try_lock().unwrap();
+        assert!(!compact_if_needed_with_worker_guard(tmp.path(), Some(&worker_guard)).unwrap());
+        drop(ledger_lock);
+
+        // With only worker_guard held by the caller, compaction proceeds.
+        assert!(compact_if_needed_with_worker_guard(tmp.path(), Some(&worker_guard)).unwrap());
+        let loaded = load_entries(tmp.path()).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].ts, 20);
         assert!(!has_temp_files(&targone_dir(tmp.path())));
     }
 
