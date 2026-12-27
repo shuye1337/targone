@@ -1,3 +1,5 @@
+pub mod compress;
+pub mod dedup;
 pub mod gc;
 pub mod incremental;
 
