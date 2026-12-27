@@ -2,10 +2,10 @@ use super::{ensure_non_symlink_within_target, norm_path_key, ApplyContext, Pass,
 use crate::config::Config;
 use crate::lock::IncrementalLockGuard;
 use crate::model::{
-    ensure_within_target, summarize_categories, ActionCategory, PassPlan, PassReport,
-    PlannedAction, SkippedItem,
+    summarize_categories, ActionCategory, PassPlan, PassReport, PlannedAction, SkippedItem,
 };
 use crate::passes::gc::compute_ledger_live_units;
+use crate::scanner::session_lock_path;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -51,31 +51,38 @@ impl IncrementalPass {
                 continue;
             }
 
-            let computed_live_incs;
-            let live_incs: Option<&HashSet<String>> = match precomputed_live_incs
-                .and_then(|m| m.get(&profile.profile_id))
-            {
-                Some(incs) => Some(incs),
-                None => {
-                    computed_live_incs = ctx.ledger.and_then(|entries| {
-                        let has_profile =
-                            entries.iter().any(|e| e.profile_id == profile.profile_id);
-                        if !has_profile {
-                            return None;
+            let computed_liveness;
+            let (live_incs, partial_ledger): (Option<&HashSet<String>>, bool) =
+                match precomputed_live_incs.and_then(|m| m.get(&profile.profile_id)) {
+                    Some(incs) => (Some(incs), false),
+                    None => {
+                        computed_liveness = ctx.ledger.and_then(|entries| {
+                            let has_profile =
+                                entries.iter().any(|e| e.profile_id == profile.profile_id);
+                            if !has_profile {
+                                return None;
+                            }
+                            Some(compute_ledger_live_units(
+                                profile,
+                                entries,
+                                ctx.now,
+                                grace,
+                                ctx.drop_old_rustc,
+                                ctx.installed_rustc_ids.as_ref(),
+                            ))
+                        });
+                        match computed_liveness.as_ref() {
+                            Some(l) => (Some(&l.live_incs), l.partial_ledger),
+                            None => (None, false),
                         }
-                        let (_, _, incs) = compute_ledger_live_units(
-                            profile,
-                            entries,
-                            ctx.now,
-                            grace,
-                            ctx.drop_old_rustc,
-                            ctx.installed_rustc_ids.as_ref(),
-                        );
-                        Some(incs)
-                    });
-                    computed_live_incs.as_ref()
-                }
-            };
+                    }
+                };
+            if partial_ledger {
+                plan.warnings.push(format!(
+                    "partial ledger for profile '{}': skipping ledger-based stale incremental dir eviction",
+                    profile.profile_id
+                ));
+            }
 
             // Max mtime per crate_name for no-ledger fallback
             let mut crate_max_mtime: HashMap<&str, SystemTime> = HashMap::new();
@@ -96,7 +103,9 @@ impl IncrementalPass {
                 if keep_pkgs.contains(&inc.crate_name.replace('-', "_")) {
                     continue;
                 }
-                let is_stale_dir = if let Some(incs) = live_incs {
+                let is_stale_dir = if partial_ledger {
+                    false
+                } else if let Some(incs) = live_incs {
                     !incs.contains(&norm_path_key(&inc.path))
                         && inc.latest_mtime.map(|m| m < cutoff).unwrap_or(false)
                 } else {
@@ -208,7 +217,7 @@ impl Pass for IncrementalPass {
                     let Some(raw_parent) = action.primary_path().parent() else {
                         continue;
                     };
-                    match ensure_within_target(ctx.target_dir, raw_parent) {
+                    match ensure_non_symlink_within_target(ctx.target_dir, raw_parent) {
                         Ok(p) => p,
                         Err(reason) => {
                             report.skipped.push(SkippedItem {
@@ -267,9 +276,7 @@ impl Pass for IncrementalPass {
                         .file_name()
                         .unwrap_or_default()
                         .to_string_lossy();
-                    let parts: Vec<&str> = sname.splitn(4, '-').collect();
-                    let maybe_lock = (parts.len() >= 3)
-                        .then(|| inc_dir.join(format!("{}-{}-{}.lock", parts[0], parts[1], parts[2])));
+                    let maybe_lock = session_lock_path(&inc_dir, &sname);
                     drop(lock_guard);
                     if let Some(lp) = maybe_lock {
                         if std::fs::symlink_metadata(&lp)
@@ -300,6 +307,7 @@ mod tests {
     use super::*;
     use crate::platform::{default_compressor, default_probe};
     use crate::scanner::scan_target;
+    use std::path::PathBuf;
 
     #[test]
     fn prunes_older_session_only_when_newest_is_finalized() {
@@ -431,5 +439,187 @@ mod tests {
         assert!(!s_old_lock.exists(), "old session lock file should be deleted");
         assert!(s_new.exists(), "newest session dir must remain");
         assert!(s_new_lock.exists(), "newest session lock file must remain");
+    }
+
+    #[test]
+    fn incremental_apply_removes_stale_dir_without_lock_and_skips_held_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path().join("target");
+        let inc_root = t.join("debug").join("incremental");
+
+        // Stale dir with no s-*.lock file
+        let inc_unlocked = inc_root.join("demo-111111");
+        let s_unlocked = inc_unlocked.join("s-100-aaa-h1");
+        std::fs::create_dir_all(&s_unlocked).unwrap();
+        for f in ["dep-graph.bin", "query-cache.bin", "work-products.bin"] {
+            std::fs::write(s_unlocked.join(f), b"old").unwrap();
+        }
+
+        // Stale dir with a currently held s-*.lock file
+        let inc_held = inc_root.join("demo-222222");
+        let s_held = inc_held.join("s-101-bbb-h2");
+        std::fs::create_dir_all(&s_held).unwrap();
+        for f in ["dep-graph.bin", "query-cache.bin", "work-products.bin"] {
+            std::fs::write(s_held.join(f), b"held").unwrap();
+        }
+        let held_lock_path = inc_held.join("s-101-bbb.lock");
+        let held_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&held_lock_path)
+            .unwrap();
+        held_file.try_lock().unwrap();
+
+        let plan = PassPlan {
+            name: "incremental".into(),
+            actions: vec![
+                PlannedAction::RemoveDir {
+                    category: ActionCategory::StaleIncrementalDir,
+                    profile_id: "debug".into(),
+                    path: inc_unlocked.clone(),
+                    estimated_bytes: 0,
+                    reason: "test unlocked".into(),
+                },
+                PlannedAction::RemoveDir {
+                    category: ActionCategory::StaleIncrementalDir,
+                    profile_id: "debug".into(),
+                    path: inc_held.clone(),
+                    estimated_bytes: 0,
+                    reason: "test held".into(),
+                },
+            ],
+            skipped: vec![],
+            warnings: vec![],
+        };
+        let probe = default_probe();
+        let comp = default_compressor();
+        let mut locked = HashSet::new();
+        locked.insert("debug".to_string());
+        let apply_ctx = ApplyContext {
+            target_dir: &t,
+            locked_profiles: &locked,
+            probe: probe.as_ref(),
+            compressor: comp.as_ref(),
+        };
+        let report = IncrementalPass.apply(&plan, &apply_ctx);
+        assert_eq!(report.actions_count, 1);
+        assert!(!inc_unlocked.exists(), "unlocked stale dir should be deleted");
+        assert!(inc_held.exists(), "held lock dir must not be deleted");
+        assert!(report
+            .skipped
+            .iter()
+            .any(|s| s.path == inc_held && s.reason == "incremental session lock held"));
+        drop(held_file);
+    }
+
+    #[test]
+    fn incremental_no_ledger_fallback_uses_crate_max_mtime_minus_grace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path().join("target");
+        let inc_root = t.join("debug").join("incremental");
+        let now = SystemTime::now();
+        let old_mtime = now - Duration::from_secs(10 * 86_400);
+        let recent_mtime = now - Duration::from_secs(2 * 86_400);
+
+        let mk = |name: &str, mtime: SystemTime| {
+            let dir = inc_root.join(name);
+            let s = dir.join("s-100-aaa-h1");
+            std::fs::create_dir_all(&s).unwrap();
+            for f in ["dep-graph.bin", "query-cache.bin", "work-products.bin"] {
+                let file = std::fs::File::create(s.join(f)).unwrap();
+                std::io::Write::write_all(&mut &file, b"ok").unwrap();
+                file.set_modified(mtime).unwrap();
+            }
+            dir
+        };
+
+        let inc_old = mk("demo-old", old_mtime);
+        let inc_recent = mk("demo-recent", recent_mtime);
+        let inc_new = mk("demo-new", now);
+
+        let probe = default_probe();
+        let comp = default_compressor();
+        let scan = scan_target(&t, probe.as_ref());
+        let mut cfg = Config::default();
+        cfg.gc.stale_toolchain_grace_days = 7;
+        let ctx = ScanContext {
+            scan: &scan,
+            ledger: None,
+            probe: probe.as_ref(),
+            compressor: comp.as_ref(),
+            now,
+            installed_rustc_ids: None,
+            force_legacy: false,
+            drop_old_rustc: false,
+            with_dedup: false,
+        };
+        let plan = IncrementalPass.plan(&ctx, &cfg);
+        let removed: HashSet<PathBuf> = plan
+            .actions
+            .iter()
+            .filter(|a| a.category() == ActionCategory::StaleIncrementalDir)
+            .map(|a| a.primary_path().to_path_buf())
+            .collect();
+        assert!(removed.contains(&inc_old), "older than max - 7d should be removed");
+        assert!(!removed.contains(&inc_recent), "within grace window must survive");
+        assert!(!removed.contains(&inc_new), "newest dir must survive");
+    }
+
+    #[test]
+    fn incremental_partial_ledger_skips_stale_dir_eviction_with_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path().join("target");
+        let dbg = t.join("debug");
+        let u_app = dbg.join("build").join("app").join("0000000000000001");
+        let u_mid = dbg.join("build").join("mid").join("1111111111111111");
+        for u in [&u_app, &u_mid] {
+            std::fs::create_dir_all(u.join("fingerprint")).unwrap();
+            std::fs::create_dir_all(u.join("out")).unwrap();
+            std::fs::write(u.join("fingerprint").join("bin-app.json"), r#"{"rustc":100}"#).unwrap();
+        }
+        std::fs::write(u_mid.join("out").join("libmid.rlib"), b"mid").unwrap();
+
+        let inc_dir = dbg.join("incremental").join("mid-111111");
+        let s = inc_dir.join("s-100-aaa-h1");
+        std::fs::create_dir_all(&s).unwrap();
+        for f in ["dep-graph.bin", "query-cache.bin", "work-products.bin"] {
+            std::fs::write(s.join(f), b"data").unwrap();
+        }
+
+        let entries = vec![crate::ledger::LedgerEntry {
+            ts: 10,
+            rustc_id: "1.101.0|abc|x86_64".into(),
+            profile_id: "debug".into(),
+            unit_dir: Some(u_app),
+            pkg_name: "app".into(),
+            crate_name: "app".into(),
+            target_kind: "bin".into(),
+            is_primary: true,
+            incremental_dir: None,
+            extern_paths: vec![u_mid.join("out").join("libmid.rlib")],
+            extra_live_dirs: vec![],
+        }];
+
+        let probe = default_probe();
+        let comp = default_compressor();
+        let scan = scan_target(&t, probe.as_ref());
+        let mut cfg = Config::default();
+        cfg.gc.stale_toolchain_grace_days = 0;
+        let ctx = ScanContext {
+            scan: &scan,
+            ledger: Some(&entries),
+            probe: probe.as_ref(),
+            compressor: comp.as_ref(),
+            now: SystemTime::now() + Duration::from_secs(10),
+            installed_rustc_ids: None,
+            force_legacy: false,
+            drop_old_rustc: false,
+            with_dedup: false,
+        };
+        let plan = IncrementalPass.plan(&ctx, &cfg);
+        assert!(!plan.warnings.is_empty(), "expected partial ledger warning");
+        assert!(plan.actions.is_empty(), "partial ledger must skip stale dir eviction");
     }
 }

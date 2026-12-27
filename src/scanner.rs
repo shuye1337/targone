@@ -145,8 +145,17 @@ fn has_cargo_marker(dir: &Path) -> bool {
         .any(|m| std::fs::symlink_metadata(dir.join(m)).is_ok())
 }
 
-fn is_hex_16(s: &str) -> bool {
+pub(crate) fn is_hex_16(s: &str) -> bool {
     s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Derives `s-<ts>-<id>.lock` inside `inc_dir` for an incremental session directory name.
+pub(crate) fn session_lock_path(inc_dir: &Path, session_name: &str) -> Option<PathBuf> {
+    if !session_name.starts_with("s-") {
+        return None;
+    }
+    let parts: Vec<&str> = session_name.splitn(4, '-').collect();
+    (parts.len() >= 3).then(|| inc_dir.join(format!("{}-{}-{}.lock", parts[0], parts[1], parts[2])))
 }
 
 fn is_legacy_build_dir_name(name: &str) -> bool {
@@ -463,13 +472,7 @@ fn scan_incremental(
                             .unwrap_or(false)
                     });
                 // Lock file format: s-<ts>-<id>.lock for dir s-<ts>-<id>-<hash>
-                let parts: Vec<&str> = sname.splitn(4, '-').collect();
-                let lock_path = if parts.len() >= 3 {
-                    let lp = dir.join(format!("{}-{}-{}.lock", parts[0], parts[1], parts[2]));
-                    is_real_file(&lp).then_some(lp)
-                } else {
-                    None
-                };
+                let lock_path = session_lock_path(&dir, &sname).filter(|lp| is_real_file(lp));
                 sessions.push(IncSession {
                     path: sp,
                     lock_path,
@@ -496,8 +499,8 @@ fn out_max_mtime(u: &V2Unit) -> Option<SystemTime> {
     u.out_file_ids.iter().filter_map(|(_, _, m)| *m).max()
 }
 
-pub fn build_target_latest_ts(v2_units: &[V2Unit]) -> HashMap<String, SystemTime> {
-    // Active rustc group = group with max invoked_mtime (fallback: max mtime of out/ files).
+/// Returns the active rustc hash group (max `invoked_mtime`, falling back to max `out/` mtime).
+pub fn active_rustc_group(v2_units: &[V2Unit]) -> Option<u64> {
     let mut group_max: HashMap<u64, SystemTime> = HashMap::new();
     for u in v2_units {
         if let UnitParseState::Parsed {
@@ -505,8 +508,7 @@ pub fn build_target_latest_ts(v2_units: &[V2Unit]) -> HashMap<String, SystemTime
             invoked_mtime,
         } = u.state
         {
-            let ts = invoked_mtime.or_else(|| out_max_mtime(u));
-            if let Some(t) = ts {
+            if let Some(t) = invoked_mtime.or_else(|| out_max_mtime(u)) {
                 group_max
                     .entry(rustc_hash)
                     .and_modify(|prev| {
@@ -518,10 +520,14 @@ pub fn build_target_latest_ts(v2_units: &[V2Unit]) -> HashMap<String, SystemTime
             }
         }
     }
-    let active_group = group_max
+    group_max
         .into_iter()
         .max_by_key(|(h, t)| (*t, *h))
-        .map(|(h, _)| h);
+        .map(|(h, _)| h)
+}
+
+pub fn build_target_latest_ts(v2_units: &[V2Unit]) -> HashMap<String, SystemTime> {
+    let active_group = active_rustc_group(v2_units);
 
     let mut map: HashMap<String, SystemTime> = HashMap::new();
     for u in v2_units {
@@ -962,5 +968,21 @@ mod tests {
         assert_eq!(dbg_scan.v2_units.len(), 1);
         assert_eq!(dbg_scan.v2_units[0].out_file_ids.len(), 1);
         assert_eq!(dbg_scan.v2_units[0].out_file_ids[0].0, "libapp.rlib");
+    }
+
+    #[test]
+    fn session_lock_path_validates_prefix_and_segments() {
+        let dir = Path::new("/tmp/inc");
+        assert_eq!(
+            session_lock_path(dir, "s-100-abc-hash"),
+            Some(dir.join("s-100-abc.lock"))
+        );
+        assert_eq!(
+            session_lock_path(dir, "s-100-abc"),
+            Some(dir.join("s-100-abc.lock"))
+        );
+        assert_eq!(session_lock_path(dir, "x-100-abc-hash"), None);
+        assert_eq!(session_lock_path(dir, "s-100"), None);
+        assert_eq!(session_lock_path(dir, "random"), None);
     }
 }

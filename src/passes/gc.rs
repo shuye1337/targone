@@ -14,6 +14,17 @@ use std::time::{Duration, Instant, SystemTime};
 
 pub struct GcPass;
 
+pub(crate) fn parse_rustup_toolchain_names(stdout: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for line in stdout.lines() {
+        let Some(name) = line.split_whitespace().next() else {
+            continue;
+        };
+        names.push(name.to_string());
+    }
+    names
+}
+
 /// Queries `rustup toolchain list` and runs `rustc +<name> -vV` for each toolchain.
 /// Returns `None` if `rustup` is unavailable or any query fails.
 pub fn probe_installed_rustc_ids() -> Option<HashSet<String>> {
@@ -24,13 +35,10 @@ pub fn probe_installed_rustc_ids() -> Option<HashSet<String>> {
     if !list.status.success() {
         return None;
     }
+    let stdout = String::from_utf8_lossy(&list.stdout);
     let mut ids = HashSet::new();
-    for line in String::from_utf8_lossy(&list.stdout).lines() {
-        let name = line.split_whitespace().next()?;
-        if name.is_empty() {
-            continue;
-        }
-        let id = crate::ledger::query_rustc_id(Path::new("rustc"), Some(name)).ok()?;
+    for name in parse_rustup_toolchain_names(&stdout) {
+        let id = crate::ledger::query_rustc_id(Path::new("rustc"), Some(&name)).ok()?;
         ids.insert(id);
     }
     (!ids.is_empty()).then_some(ids)
@@ -107,6 +115,25 @@ fn record_entry_deps(
     }
 }
 
+fn strip_trailing_hash16(stem: &str) -> &str {
+    if stem.len() > 17
+        && stem.as_bytes()[stem.len() - 17] == b'_'
+        && crate::scanner::is_hex_16(&stem[stem.len() - 16..])
+    {
+        &stem[..stem.len() - 17]
+    } else {
+        stem
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct LedgerLiveness {
+    pub live_units: HashSet<String>,
+    pub old_rustc_units: HashSet<String>,
+    pub live_incs: HashSet<String>,
+    pub partial_ledger: bool,
+}
+
 /// Computes live unit dirs via BFS reachability for every `(profile_id, rustc_id)` bucket.
 pub fn compute_ledger_live_units(
     profile: &ProfileScan,
@@ -115,8 +142,7 @@ pub fn compute_ledger_live_units(
     grace: Duration,
     drop_old_rustc: bool,
     installed_rustc_ids: Option<&HashSet<String>>,
-) -> (HashSet<String>, HashSet<String>, HashSet<String>) {
-    // Returns (live_unit_keys, old_rustc_unit_keys, live_inc_keys)
+) -> LedgerLiveness {
     let mut by_rustc: HashMap<&str, Vec<&LedgerEntry>> = HashMap::new();
     for e in entries {
         if e.profile_id == profile.profile_id {
@@ -130,15 +156,18 @@ pub fn compute_ledger_live_units(
         .map(|(r, _)| *r);
 
     let cutoff = now.checked_sub(grace).unwrap_or(SystemTime::UNIX_EPOCH);
-    let unit_has_run: HashMap<String, (&str, bool)> = profile
-        .v2_units
-        .iter()
-        .map(|u| (norm_path_key(&u.unit_dir), (u.pkg_name.as_str(), u.has_run_dir)))
-        .collect();
+    let mut disk_unit_keys = HashSet::new();
+    let mut unit_has_run: HashMap<String, (String, bool)> = HashMap::new();
+    for u in &profile.v2_units {
+        let uk = norm_path_key(&u.unit_dir);
+        disk_unit_keys.insert(uk.clone());
+        unit_has_run.insert(uk, (u.pkg_name.replace('-', "_"), u.has_run_dir));
+    }
 
     let mut live_units = HashSet::new();
     let mut old_rustc_units = HashSet::new();
     let mut live_incs = HashSet::new();
+    let mut partial_ledger = false;
 
     for (rustc_id, bucket) in by_rustc {
         let bucket_max_ts = bucket.iter().map(|e| e.ts).max().unwrap_or(i64::MIN);
@@ -159,7 +188,7 @@ pub fn compute_ledger_live_units(
         // Index latest entry per unit_dir and latest root per (pkg, target_kind, crate_name)
         let mut by_unit: HashMap<String, &LedgerEntry> = HashMap::new();
         let mut latest_by_key: HashMap<(&str, &str, &str), &LedgerEntry> = HashMap::new();
-        let mut latest_build_script: HashMap<&str, &LedgerEntry> = HashMap::new();
+        let mut latest_build_script: HashMap<String, &LedgerEntry> = HashMap::new();
 
         for e in &bucket {
             if let Some(ref ud) = e.unit_dir {
@@ -183,10 +212,11 @@ pub fn compute_ledger_live_units(
                 }
             }
             if e.target_kind == "build-script-build" {
-                match latest_build_script.get(e.pkg_name.as_str()) {
+                let pkg_norm = e.pkg_name.replace('-', "_");
+                match latest_build_script.get(&pkg_norm) {
                     Some(prev) if prev.ts > e.ts => {}
                     _ => {
-                        latest_build_script.insert(e.pkg_name.as_str(), e);
+                        latest_build_script.insert(pkg_norm, e);
                     }
                 }
             }
@@ -209,6 +239,8 @@ pub fn compute_ledger_live_units(
         }
 
         let mut bucket_live_units = HashSet::new();
+        let mut retained_build_scripts = HashSet::new();
+        let mut bucket_incomplete = false;
         let mut queue = VecDeque::new();
         for r in roots {
             if let Some(ref ud) = r.unit_dir {
@@ -227,61 +259,59 @@ pub fn compute_ledger_live_units(
             }
         }
 
+        // Single BFS loop: retain build-script-build transitively for any live unit owning run/
+        // and mark bucket incomplete if a reachable on-disk unit is missing from `by_unit`.
         while let Some(uk) = queue.pop_front() {
-            if let Some(e) = by_unit.get(&uk) {
-                record_entry_deps(
-                    &profile.dir,
-                    e,
-                    &mut bucket_live_units,
-                    &mut live_incs,
-                    &mut queue,
-                );
-            }
-        }
-
-        // Preserve build-script-build (and its deps / incremental dir) for any package
-        // with a live unit in this bucket owning run/
-        let mut pkgs_needing_build_script = Vec::new();
-        for uk in &bucket_live_units {
-            if let Some((pkg, true)) = unit_has_run.get(uk) {
-                pkgs_needing_build_script.push(*pkg);
-            }
-        }
-        for pkg in pkgs_needing_build_script {
-            if let Some(bs) = latest_build_script.get(pkg) {
-                if let Some(ref ud) = bs.unit_dir {
-                    let uk = norm_path_key(ud);
-                    if bucket_live_units.insert(uk.clone()) {
-                        queue.push_back(uk);
+            if let Some((pkg, true)) = unit_has_run.get(&uk) {
+                if retained_build_scripts.insert(pkg.clone()) {
+                    if let Some(bs) = latest_build_script.get(pkg.as_str()) {
+                        if let Some(ref ud) = bs.unit_dir {
+                            let bs_uk = norm_path_key(ud);
+                            if bucket_live_units.insert(bs_uk.clone()) {
+                                queue.push_back(bs_uk);
+                            }
+                        } else {
+                            record_entry_deps(
+                                &profile.dir,
+                                bs,
+                                &mut bucket_live_units,
+                                &mut live_incs,
+                                &mut queue,
+                            );
+                        }
                     }
-                } else {
+                }
+            }
+            match by_unit.get(&uk) {
+                Some(e) => {
                     record_entry_deps(
                         &profile.dir,
-                        bs,
+                        e,
                         &mut bucket_live_units,
                         &mut live_incs,
                         &mut queue,
                     );
                 }
+                None => {
+                    if disk_unit_keys.contains(&uk) {
+                        bucket_incomplete = true;
+                    }
+                }
             }
         }
 
-        while let Some(uk) = queue.pop_front() {
-            if let Some(e) = by_unit.get(&uk) {
-                record_entry_deps(
-                    &profile.dir,
-                    e,
-                    &mut bucket_live_units,
-                    &mut live_incs,
-                    &mut queue,
-                );
-            }
+        if bucket_incomplete {
+            partial_ledger = true;
         }
-
         live_units.extend(bucket_live_units);
     }
 
-    (live_units, old_rustc_units, live_incs)
+    LedgerLiveness {
+        live_units,
+        old_rustc_units,
+        live_incs,
+        partial_ledger,
+    }
 }
 
 impl Pass for GcPass {
@@ -321,7 +351,7 @@ impl Pass for GcPass {
                 .unwrap_or(false);
 
             if has_profile_ledger {
-                let (live, old_rustc, _) = compute_ledger_live_units(
+                let liveness = compute_ledger_live_units(
                     profile,
                     ctx.ledger.unwrap(),
                     ctx.now,
@@ -329,6 +359,12 @@ impl Pass for GcPass {
                     ctx.drop_old_rustc,
                     ctx.installed_rustc_ids.as_ref(),
                 );
+                if liveness.partial_ledger {
+                    plan.warnings.push(format!(
+                        "partial ledger for profile '{}': reachable on-disk unit missing from ledger; skipping superseded-unit eviction",
+                        profile.profile_id
+                    ));
+                }
                 for u in &profile.v2_units {
                     if keep_pkgs.contains(&u.pkg_name.replace('-', "_")) {
                         continue;
@@ -341,7 +377,8 @@ impl Pass for GcPass {
                         continue;
                     }
                     let uk = norm_path_key(&u.unit_dir);
-                    if old_rustc.contains(&uk) {
+                    if liveness.old_rustc_units.contains(&uk) && !liveness.live_units.contains(&uk)
+                    {
                         deleting_units.insert(uk);
                         plan.actions.push(PlannedAction::RemoveDir {
                             category: ActionCategory::OldRustc,
@@ -350,7 +387,10 @@ impl Pass for GcPass {
                             estimated_bytes: u.estimated_bytes,
                             reason: "uninstalled or older rustc toolchain".to_string(),
                         });
-                    } else if !live.contains(&uk) && is_older_than(u.latest_mtime, cutoff) {
+                    } else if !liveness.partial_ledger
+                        && !liveness.live_units.contains(&uk)
+                        && is_older_than(u.latest_mtime, cutoff)
+                    {
                         deleting_units.insert(uk);
                         plan.actions.push(PlannedAction::RemoveDir {
                             category: ActionCategory::SupersededUnit,
@@ -373,30 +413,8 @@ impl Pass for GcPass {
                     }
                 }
             } else {
-                // No-ledger fallback: group by fingerprint.rustc u64 inside this profile
-                let mut group_max: HashMap<u64, SystemTime> = HashMap::new();
-                for u in &profile.v2_units {
-                    if let UnitParseState::Parsed {
-                        rustc_hash,
-                        invoked_mtime,
-                    } = u.state
-                    {
-                        if let Some(t) = invoked_mtime.or(u.latest_mtime) {
-                            group_max
-                                .entry(rustc_hash)
-                                .and_modify(|p| {
-                                    if t > *p {
-                                        *p = t;
-                                    }
-                                })
-                                .or_insert(t);
-                        }
-                    }
-                }
-                let active_group = group_max
-                    .into_iter()
-                    .max_by_key(|(h, t)| (*t, *h))
-                    .map(|(h, _)| h);
+                // No-ledger fallback: reuse shared active_rustc_group() helper
+                let active_group = crate::scanner::active_rustc_group(&profile.v2_units);
 
                 for u in &profile.v2_units {
                     if keep_pkgs.contains(&u.pkg_name.replace('-', "_")) {
@@ -474,7 +492,14 @@ impl Pass for GcPass {
                         if let Some((ext, stem)) =
                             crate::scanner::normalize_artifact_stem(Path::new(fname))
                         {
-                            surviving_stems_and_exts.insert((stem, ext));
+                            let stripped = strip_trailing_hash16(&stem);
+                            if stripped != stem {
+                                surviving_stems_and_exts.insert((stripped.to_string(), ext.clone()));
+                            }
+                            surviving_stems_and_exts.insert((stem, ext.clone()));
+                            for target_name in &u.target_names {
+                                surviving_stems_and_exts.insert((target_name.clone(), ext.clone()));
+                            }
                         }
                     }
                 }
@@ -867,7 +892,7 @@ mod tests {
         cfg.gc.stale_toolchain_grace_days = 0;
         let now = SystemTime::now() + Duration::from_secs(10);
 
-        let (live, _, live_incs) = compute_ledger_live_units(
+        let liveness = compute_ledger_live_units(
             &scan.profiles[0],
             &entries,
             now,
@@ -875,10 +900,11 @@ mod tests {
             false,
             None,
         );
-        assert!(live.contains(&norm_path_key(&u_bs)));
-        assert!(live.contains(&norm_path_key(&u_bs_dep)));
-        assert!(live_incs.contains(&norm_path_key(&inc_bs)));
-        assert!(!live.contains(&norm_path_key(&u_bs_stale)));
+        assert!(!liveness.partial_ledger);
+        assert!(liveness.live_units.contains(&norm_path_key(&u_bs)));
+        assert!(liveness.live_units.contains(&norm_path_key(&u_bs_dep)));
+        assert!(liveness.live_incs.contains(&norm_path_key(&inc_bs)));
+        assert!(!liveness.live_units.contains(&norm_path_key(&u_bs_stale)));
 
         let ctx = ScanContext {
             scan: &scan,
@@ -1088,5 +1114,342 @@ mod tests {
             .iter()
             .any(|s| s.path == link && s.reason == "refusing to follow symlink"));
         assert!(marker.exists(), "symlink target must not be deleted");
+    }
+
+    #[test]
+    fn copied_top_level_artifact_protected_despite_hashed_out_filename() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path().join("target");
+        let dbg = t.join("debug");
+        write_v2_unit(
+            &dbg,
+            "live-crate",
+            "1111111111111111",
+            100,
+            "lib-live_crate",
+            false,
+            &[("liblive_crate-1111111111111111.rlib", b"live")],
+        );
+        // Copy (distinct FileId, NOT a hardlink)
+        let copied_top = dbg.join("liblive-crate.rlib");
+        std::fs::write(&copied_top, b"copied-live").unwrap();
+        let orphan_top = dbg.join("libdead_crate.rlib");
+        std::fs::write(&orphan_top, b"orphan").unwrap();
+
+        let probe = default_probe();
+        let comp = default_compressor();
+        let scan = scan_target(&t, probe.as_ref());
+        let mut cfg = Config::default();
+        cfg.gc.stale_toolchain_grace_days = 0;
+        let ctx = ScanContext {
+            scan: &scan,
+            ledger: None,
+            probe: probe.as_ref(),
+            compressor: comp.as_ref(),
+            now: SystemTime::now() + Duration::from_secs(10),
+            installed_rustc_ids: None,
+            force_legacy: false,
+            drop_old_rustc: false,
+            with_dedup: false,
+        };
+        let plan = GcPass.plan(&ctx, &cfg);
+        let orphans: Vec<&Path> = plan
+            .actions
+            .iter()
+            .filter(|a| a.category() == ActionCategory::Orphan)
+            .map(|a| a.primary_path())
+            .collect();
+        assert_eq!(orphans, vec![orphan_top.as_path()]);
+    }
+
+    #[test]
+    fn ledger_bfs_retains_transitive_build_script_build_for_build_dep_run_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path().join("target");
+        let dbg = t.join("debug");
+        let u_app = write_v2_unit(&dbg, "app", "0000000000000001", 100, "bin-app", false, &[]);
+        let u_ring = write_v2_unit(
+            &dbg,
+            "ring",
+            "1111111111111111",
+            100,
+            "lib-ring",
+            true,
+            &[("libring-1111111111111111.rlib", b"ring")],
+        );
+        let u_ring_bs = write_v2_unit(
+            &dbg,
+            "ring",
+            "2222222222222222",
+            100,
+            "build-script-build",
+            false,
+            &[],
+        );
+        let u_sub_sys = write_v2_unit(
+            &dbg,
+            "sub-sys",
+            "3333333333333333",
+            100,
+            "lib-sub_sys",
+            true,
+            &[("libsub_sys-3333333333333333.rlib", b"sub")],
+        );
+        let u_sub_sys_bs = write_v2_unit(
+            &dbg,
+            "sub-sys",
+            "4444444444444444",
+            100,
+            "build-script-build",
+            false,
+            &[],
+        );
+
+        let rustc = "1.101.0|abc|x86_64".to_string();
+        let entries = vec![
+            LedgerEntry {
+                ts: 1,
+                rustc_id: rustc.clone(),
+                profile_id: "debug".into(),
+                unit_dir: Some(u_sub_sys_bs.clone()),
+                pkg_name: "sub-sys".into(),
+                crate_name: "build_script_build".into(),
+                target_kind: "build-script-build".into(),
+                is_primary: false,
+                incremental_dir: None,
+                extern_paths: vec![],
+                extra_live_dirs: vec![],
+            },
+            LedgerEntry {
+                ts: 2,
+                rustc_id: rustc.clone(),
+                profile_id: "debug".into(),
+                unit_dir: Some(u_sub_sys.clone()),
+                pkg_name: "sub-sys".into(),
+                crate_name: "sub_sys".into(),
+                target_kind: "lib".into(),
+                is_primary: false,
+                incremental_dir: None,
+                extern_paths: vec![],
+                extra_live_dirs: vec![],
+            },
+            LedgerEntry {
+                ts: 3,
+                rustc_id: rustc.clone(),
+                profile_id: "debug".into(),
+                unit_dir: Some(u_ring_bs.clone()),
+                pkg_name: "ring".into(),
+                crate_name: "build_script_build".into(),
+                target_kind: "build-script-build".into(),
+                is_primary: false,
+                incremental_dir: None,
+                extern_paths: vec![u_sub_sys
+                    .join("out")
+                    .join("libsub_sys-3333333333333333.rlib")],
+                extra_live_dirs: vec![],
+            },
+            LedgerEntry {
+                ts: 4,
+                rustc_id: rustc.clone(),
+                profile_id: "debug".into(),
+                unit_dir: Some(u_ring.clone()),
+                pkg_name: "ring".into(),
+                crate_name: "ring".into(),
+                target_kind: "lib".into(),
+                is_primary: false,
+                incremental_dir: None,
+                extern_paths: vec![],
+                extra_live_dirs: vec![],
+            },
+            LedgerEntry {
+                ts: 5,
+                rustc_id: rustc,
+                profile_id: "debug".into(),
+                unit_dir: Some(u_app.clone()),
+                pkg_name: "app".into(),
+                crate_name: "app".into(),
+                target_kind: "bin".into(),
+                is_primary: true,
+                incremental_dir: None,
+                extern_paths: vec![u_ring.join("out").join("libring-1111111111111111.rlib")],
+                extra_live_dirs: vec![],
+            },
+        ];
+
+        let probe = default_probe();
+        let scan = scan_target(&t, probe.as_ref());
+        let liveness = compute_ledger_live_units(
+            &scan.profiles[0],
+            &entries,
+            SystemTime::now() + Duration::from_secs(10),
+            Duration::ZERO,
+            false,
+            None,
+        );
+        assert!(!liveness.partial_ledger);
+        assert!(liveness.live_units.contains(&norm_path_key(&u_ring_bs)));
+        assert!(liveness.live_units.contains(&norm_path_key(&u_sub_sys)));
+        assert!(liveness.live_units.contains(&norm_path_key(&u_sub_sys_bs)));
+    }
+
+    #[test]
+    fn partial_ledger_skips_superseded_unit_eviction_with_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path().join("target");
+        let dbg = t.join("debug");
+        let u_app = write_v2_unit(&dbg, "app", "0000000000000001", 100, "bin-app", false, &[]);
+        // Reachable cache-hit crate present on disk but MISSING from ledger entries!
+        let u_mid = write_v2_unit(
+            &dbg,
+            "mid",
+            "1111111111111111",
+            100,
+            "lib-mid",
+            false,
+            &[("libmid-1111111111111111.rlib", b"mid")],
+        );
+        let u_leaf = write_v2_unit(
+            &dbg,
+            "leaf",
+            "2222222222222222",
+            100,
+            "lib-leaf",
+            false,
+            &[("libleaf-2222222222222222.rlib", b"leaf")],
+        );
+
+        let entries = vec![LedgerEntry {
+            ts: 10,
+            rustc_id: "1.101.0|abc|x86_64".into(),
+            profile_id: "debug".into(),
+            unit_dir: Some(u_app),
+            pkg_name: "app".into(),
+            crate_name: "app".into(),
+            target_kind: "bin".into(),
+            is_primary: true,
+            incremental_dir: None,
+            extern_paths: vec![u_mid.join("out").join("libmid-1111111111111111.rlib")],
+            extra_live_dirs: vec![],
+        }];
+
+        let probe = default_probe();
+        let comp = default_compressor();
+        let scan = scan_target(&t, probe.as_ref());
+        let mut cfg = Config::default();
+        cfg.gc.stale_toolchain_grace_days = 0;
+        let now = SystemTime::now() + Duration::from_secs(10);
+
+        let liveness =
+            compute_ledger_live_units(&scan.profiles[0], &entries, now, Duration::ZERO, false, None);
+        assert!(liveness.partial_ledger);
+
+        let ctx = ScanContext {
+            scan: &scan,
+            ledger: Some(&entries),
+            probe: probe.as_ref(),
+            compressor: comp.as_ref(),
+            now,
+            installed_rustc_ids: None,
+            force_legacy: false,
+            drop_old_rustc: false,
+            with_dedup: false,
+        };
+        let plan = GcPass.plan(&ctx, &cfg);
+        assert!(!plan.warnings.is_empty(), "expected partial ledger warning");
+        assert!(
+            plan.actions
+                .iter()
+                .all(|a| a.category() != ActionCategory::SupersededUnit),
+            "partial ledger must skip SupersededUnit eviction: {:?}",
+            plan.actions
+        );
+        assert!(u_leaf.exists());
+    }
+
+    #[test]
+    fn parse_rustup_toolchain_names_skips_blank_lines_and_markers() {
+        let out = "\n   \nstable-x86_64-pc-windows-msvc (default)\n\nnightly-2026-12-01-x86_64-pc-windows-msvc (active, default)\n  1.95.0-x86_64-unknown-linux-gnu\t\n";
+        assert_eq!(
+            parse_rustup_toolchain_names(out),
+            vec![
+                "stable-x86_64-pc-windows-msvc",
+                "nightly-2026-12-01-x86_64-pc-windows-msvc",
+                "1.95.0-x86_64-unknown-linux-gnu",
+            ]
+        );
+    }
+
+    #[test]
+    fn gc_respects_keep_packages_unparsed_skip_and_unlocked_profile_skip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tmp.path().join("target");
+        let dbg = t.join("debug");
+        let u_kept = write_v2_unit(&dbg, "my-kept", "1111111111111111", 100, "lib-my_kept", false, &[]);
+        let u_old = write_v2_unit(&dbg, "old-pkg", "2222222222222222", 100, "lib-old_pkg", false, &[]);
+        let u_unparsed = dbg.join("build").join("broken").join("3333333333333333");
+        std::fs::create_dir_all(u_unparsed.join("fingerprint")).unwrap();
+        std::fs::create_dir_all(u_unparsed.join("out")).unwrap();
+        std::fs::write(u_unparsed.join("fingerprint").join("lib-broken.json"), b"{bad").unwrap();
+
+        let entries = vec![LedgerEntry {
+            ts: 10,
+            rustc_id: "1.101.0|abc|x86_64".into(),
+            profile_id: "debug".into(),
+            unit_dir: Some(dbg.join("build").join("app").join("9999999999999999")),
+            pkg_name: "app".into(),
+            crate_name: "app".into(),
+            target_kind: "bin".into(),
+            is_primary: true,
+            incremental_dir: None,
+            extern_paths: vec![],
+            extra_live_dirs: vec![],
+        }];
+
+        let probe = default_probe();
+        let comp = default_compressor();
+        let scan = scan_target(&t, probe.as_ref());
+        let mut cfg = Config::default();
+        cfg.gc.stale_toolchain_grace_days = 0;
+        cfg.gc.keep_packages = vec!["my-kept".into()];
+        let ctx = ScanContext {
+            scan: &scan,
+            ledger: Some(&entries),
+            probe: probe.as_ref(),
+            compressor: comp.as_ref(),
+            now: SystemTime::now() + Duration::from_secs(10),
+            installed_rustc_ids: None,
+            force_legacy: false,
+            drop_old_rustc: false,
+            with_dedup: false,
+        };
+        let plan = GcPass.plan(&ctx, &cfg);
+        let removed: HashSet<PathBuf> = plan
+            .actions
+            .iter()
+            .map(|a| a.primary_path().to_path_buf())
+            .collect();
+        assert!(!removed.contains(&u_kept), "keep_packages must protect unit");
+        assert!(removed.contains(&u_old), "unreachable non-kept unit should be planned");
+        assert!(!removed.contains(&u_unparsed));
+        assert!(plan
+            .skipped
+            .iter()
+            .any(|s| s.path == u_unparsed && s.reason == "unparsed fingerprint"));
+
+        // apply() without profile lock in locked_profiles must skip the action
+        let empty_locked = HashSet::new();
+        let apply_ctx = ApplyContext {
+            target_dir: &t,
+            locked_profiles: &empty_locked,
+            probe: probe.as_ref(),
+            compressor: comp.as_ref(),
+        };
+        let report = GcPass.apply(&plan, &apply_ctx);
+        assert_eq!(report.actions_count, 0);
+        assert!(report
+            .skipped
+            .iter()
+            .any(|s| s.path == u_old && s.reason == "profile locked by active Cargo build"));
+        assert!(u_old.exists(), "locked profile action must not delete dir");
     }
 }
