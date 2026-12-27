@@ -409,7 +409,7 @@ pub fn find_workspace_root(start: &Path) -> Option<PathBuf> {
     nearest_manifest
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
+pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
     for comp in path.components() {
