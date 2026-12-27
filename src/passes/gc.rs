@@ -730,6 +730,7 @@ mod tests {
             force_legacy: false,
             drop_old_rustc: false,
             with_dedup: false,
+            excluded_paths: HashSet::new(),
         };
         let plan = GcPass.plan(&ctx, &cfg);
         let removed: HashSet<PathBuf> = plan
@@ -764,6 +765,7 @@ mod tests {
             force_legacy: false,
             drop_old_rustc: false,
             with_dedup: false,
+            excluded_paths: HashSet::new(),
         };
         let plan = GcPass.plan(&ctx, &cfg);
         assert!(
@@ -916,6 +918,7 @@ mod tests {
             force_legacy: false,
             drop_old_rustc: false,
             with_dedup: false,
+            excluded_paths: HashSet::new(),
         };
         let plan = GcPass.plan(&ctx, &cfg);
         let removed: HashSet<PathBuf> = plan
@@ -965,6 +968,7 @@ mod tests {
             force_legacy: false,
             drop_old_rustc: false,
             with_dedup: false,
+            excluded_paths: HashSet::new(),
         };
         let plan = GcPass.plan(&ctx, &cfg);
         let orphans: Vec<&Path> = plan
@@ -1002,6 +1006,7 @@ mod tests {
             force_legacy: true,
             drop_old_rustc: false,
             with_dedup: false,
+            excluded_paths: HashSet::new(),
         };
         let plan_v1 = GcPass.plan(&ctx_v1, &cfg);
         assert!(plan_v1.actions.is_empty());
@@ -1020,6 +1025,7 @@ mod tests {
             force_legacy: false,
             drop_old_rustc: false,
             with_dedup: false,
+            excluded_paths: HashSet::new(),
         };
         let plan_mixed = GcPass.plan(&ctx_mixed, &cfg);
         let legacy: Vec<&Path> = plan_mixed
@@ -1151,6 +1157,7 @@ mod tests {
             force_legacy: false,
             drop_old_rustc: false,
             with_dedup: false,
+            excluded_paths: HashSet::new(),
         };
         let plan = GcPass.plan(&ctx, &cfg);
         let orphans: Vec<&Path> = plan
@@ -1353,6 +1360,7 @@ mod tests {
             force_legacy: false,
             drop_old_rustc: false,
             with_dedup: false,
+            excluded_paths: HashSet::new(),
         };
         let plan = GcPass.plan(&ctx, &cfg);
         assert!(!plan.warnings.is_empty(), "expected partial ledger warning");
@@ -1421,6 +1429,7 @@ mod tests {
             force_legacy: false,
             drop_old_rustc: false,
             with_dedup: false,
+            excluded_paths: HashSet::new(),
         };
         let plan = GcPass.plan(&ctx, &cfg);
         let removed: HashSet<PathBuf> = plan

@@ -22,6 +22,7 @@ pub struct ScanContext<'a> {
     pub force_legacy: bool,
     pub drop_old_rustc: bool,
     pub with_dedup: bool,
+    pub excluded_paths: HashSet<String>,
 }
 
 pub struct ApplyContext<'a> {
@@ -55,6 +56,19 @@ pub(crate) fn norm_path_key(p: &Path) -> String {
     {
         s.into_owned()
     }
+}
+
+/// Returns `true` if `path` equals or lies beneath any normalized path key in `excluded`.
+pub(crate) fn is_under_excluded(path: &Path, excluded: &HashSet<String>) -> bool {
+    if excluded.is_empty() {
+        return false;
+    }
+    for anc in path.ancestors() {
+        if excluded.contains(&norm_path_key(anc)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Checks `symlink_metadata` on every path component strictly beneath `target_dir`

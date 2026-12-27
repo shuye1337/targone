@@ -341,6 +341,7 @@ mod tests {
             force_legacy: false,
             drop_old_rustc: false,
             with_dedup: false,
+            excluded_paths: HashSet::new(),
         };
         let p1 = IncrementalPass.plan(&ctx, &cfg);
         assert!(p1.actions.is_empty());
@@ -420,6 +421,7 @@ mod tests {
             force_legacy: false,
             drop_old_rustc: false,
             with_dedup: false,
+            excluded_paths: HashSet::new(),
         };
         let plan = IncrementalPass.plan(&ctx, &cfg);
         assert_eq!(plan.actions.len(), 2, "expected stale dir + stale session actions: {plan:?}");
@@ -554,6 +556,7 @@ mod tests {
             force_legacy: false,
             drop_old_rustc: false,
             with_dedup: false,
+            excluded_paths: HashSet::new(),
         };
         let plan = IncrementalPass.plan(&ctx, &cfg);
         let removed: HashSet<PathBuf> = plan
@@ -617,6 +620,7 @@ mod tests {
             force_legacy: false,
             drop_old_rustc: false,
             with_dedup: false,
+            excluded_paths: HashSet::new(),
         };
         let plan = IncrementalPass.plan(&ctx, &cfg);
         assert!(!plan.warnings.is_empty(), "expected partial ledger warning");

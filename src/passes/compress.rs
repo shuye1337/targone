@@ -1,4 +1,4 @@
-use super::{ensure_non_symlink_within_target, ApplyContext, Pass, ScanContext};
+use super::{ensure_non_symlink_within_target, is_under_excluded, ApplyContext, Pass, ScanContext};
 use crate::config::Config;
 use crate::model::{
     summarize_categories, FileId, PassPlan, PassReport, PlannedAction, SkippedItem,
@@ -69,8 +69,15 @@ impl Pass for CompressPass {
         let inc_cutoff = ctx.now.checked_sub(min_age);
         let mut seen_fids: HashSet<FileId> = HashSet::new();
 
-        for (p, meta) in &ctx.scan.meta_cache {
+        let mut entries: Vec<(&std::path::PathBuf, &crate::model::FileMeta)> =
+            ctx.scan.meta_cache.iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+
+        for (p, meta) in entries {
             if meta.wof_backed || meta.logical_size < cfg.compress.min_size_bytes {
+                continue;
+            }
+            if is_under_excluded(p, &ctx.excluded_paths) {
                 continue;
             }
             let Some(profile) = ctx.scan.profiles.iter().find(|pr| p.starts_with(&pr.dir)) else {
@@ -101,8 +108,6 @@ impl Pass for CompressPass {
                 algo: cfg.compress.algorithm,
             });
         }
-        plan.actions
-            .sort_by(|a, b| a.primary_path().cmp(b.primary_path()));
         plan
     }
 
@@ -253,6 +258,7 @@ mod tests {
             force_legacy: false,
             drop_old_rustc: false,
             with_dedup: false,
+            excluded_paths: HashSet::new(),
         };
         let plan = CompressPass::new(2).plan(&ctx, &cfg);
         assert!(plan.actions.is_empty());
@@ -317,11 +323,12 @@ mod tests {
             force_legacy: false,
             drop_old_rustc: false,
             with_dedup: false,
+            excluded_paths: HashSet::new(),
         };
         let plan = CompressPass::new(2).plan(&ctx, &cfg);
         assert_eq!(plan.actions.len(), 1);
         let selected = plan.actions[0].primary_path();
-        assert!(selected == eligible || selected == hardlink);
+        assert_eq!(selected, eligible.as_path());
     }
 
     #[test]
@@ -349,6 +356,7 @@ mod tests {
             force_legacy: false,
             drop_old_rustc: false,
             with_dedup: false,
+            excluded_paths: HashSet::new(),
         };
         let pass = CompressPass::new(0);
         let plan = pass.plan(&ctx, &cfg);

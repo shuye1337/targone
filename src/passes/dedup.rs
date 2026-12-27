@@ -1,4 +1,7 @@
-use super::{ensure_non_symlink_within_target, norm_path_key, ApplyContext, Pass, ScanContext};
+use super::{
+    ensure_non_symlink_within_target, is_under_excluded, norm_path_key, ApplyContext, Pass,
+    ScanContext,
+};
 use crate::config::Config;
 use crate::model::{
     summarize_categories, FileId, PassPlan, PassReport, PlannedAction, SkippedItem,
@@ -417,6 +420,9 @@ impl Pass for DedupPass {
             if meta.logical_size < cfg.dedup.min_size_bytes {
                 continue;
             }
+            if is_under_excluded(p, &ctx.excluded_paths) {
+                continue;
+            }
             if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
                 if EXCLUDED_EXTS.contains(&ext.to_ascii_lowercase().as_str()) {
                     continue;
@@ -663,6 +669,7 @@ mod tests {
             force_legacy: false,
             drop_old_rustc: false,
             with_dedup: false,
+            excluded_paths: HashSet::new(),
         };
         let plan = DedupPass.plan(&ctx, &cfg);
         assert!(plan.actions.is_empty());
@@ -715,6 +722,7 @@ mod tests {
             force_legacy: false,
             drop_old_rustc: false,
             with_dedup: true,
+            excluded_paths: HashSet::new(),
         };
         let plan = DedupPass.plan(&ctx, &cfg);
         assert!(plan.actions.is_empty());
@@ -760,6 +768,7 @@ mod tests {
             force_legacy: false,
             drop_old_rustc: false,
             with_dedup: true,
+            excluded_paths: HashSet::new(),
         };
         let plan = DedupPass.plan(&ctx, &cfg);
         assert_eq!(plan.actions.len(), 1);
@@ -815,6 +824,7 @@ mod tests {
             force_legacy: false,
             drop_old_rustc: false,
             with_dedup: true,
+            excluded_paths: HashSet::new(),
         };
         let plan = DedupPass.plan(&ctx, &cfg);
         assert_eq!(plan.actions.len(), 1);
@@ -874,6 +884,7 @@ mod tests {
             force_legacy: false,
             drop_old_rustc: false,
             with_dedup: true,
+            excluded_paths: HashSet::new(),
         };
         let plan = DedupPass.plan(&ctx, &cfg);
         assert_eq!(plan.actions.len(), 1);
@@ -939,6 +950,7 @@ mod tests {
             force_legacy: false,
             drop_old_rustc: false,
             with_dedup: true,
+            excluded_paths: HashSet::new(),
         };
         let plan = DedupPass.plan(&ctx, &cfg);
         assert!(plan.actions.is_empty());
@@ -1024,6 +1036,7 @@ mod tests {
             force_legacy: false,
             drop_old_rustc: false,
             with_dedup: true,
+            excluded_paths: HashSet::new(),
         };
         let plan = DedupPass.plan(&ctx, &cfg);
         assert!(plan.actions.is_empty());
@@ -1085,6 +1098,7 @@ mod tests {
             force_legacy: false,
             drop_old_rustc: false,
             with_dedup: true,
+            excluded_paths: HashSet::new(),
         };
         let plan = DedupPass.plan(&ctx, &cfg);
         assert!(plan.actions.is_empty());

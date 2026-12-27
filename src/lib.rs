@@ -11,13 +11,13 @@ pub mod wrapper;
 use crate::config::Config;
 use crate::lock::{ProfileLockGuard, WorkerLockGuard};
 use crate::model::{
-    summarize_categories, AggregateReport, Mode, PassPlan, PassReport, SkippedItem,
+    summarize_categories, AggregateReport, Mode, PassPlan, PassReport, PlannedAction, SkippedItem,
 };
 use crate::passes::compress::CompressPass;
 use crate::passes::dedup::DedupPass;
 use crate::passes::gc::{probe_installed_rustc_ids, GcPass};
 use crate::passes::incremental::IncrementalPass;
-use crate::passes::{ApplyContext, Pass, ScanContext};
+use crate::passes::{norm_path_key, ApplyContext, Pass, ScanContext};
 use crate::platform::{default_compressor, default_probe};
 use crate::scanner::scan_target;
 use std::collections::HashSet;
@@ -112,21 +112,33 @@ pub fn plan_pipeline(
         None
     };
 
-    let ctx = ScanContext {
-        scan: &scan,
-        ledger: ledger.as_deref(),
-        probe: probe.as_ref(),
-        compressor: compressor.as_ref(),
-        now: SystemTime::now(),
-        installed_rustc_ids,
-        force_legacy: opts.force_legacy,
-        drop_old_rustc: opts.drop_old_rustc,
-        with_dedup: opts.with_dedup,
-    };
-    let plans = passes_for(mode, cfg)
-        .into_iter()
-        .map(|p| p.plan(&ctx, cfg))
-        .collect();
+    let now = SystemTime::now();
+    let mut excluded_paths: HashSet<String> = HashSet::new();
+    let mut plans: Vec<PassPlan> = Vec::new();
+    for pass in passes_for(mode, cfg) {
+        let ctx = ScanContext {
+            scan: &scan,
+            ledger: ledger.as_deref(),
+            probe: probe.as_ref(),
+            compressor: compressor.as_ref(),
+            now,
+            installed_rustc_ids: installed_rustc_ids.clone(),
+            force_legacy: opts.force_legacy,
+            drop_old_rustc: opts.drop_old_rustc,
+            with_dedup: opts.with_dedup,
+            excluded_paths: excluded_paths.clone(),
+        };
+        let plan = pass.plan(&ctx, cfg);
+        for action in &plan.actions {
+            if matches!(
+                action,
+                PlannedAction::RemoveDir { .. } | PlannedAction::RemoveFile { .. }
+            ) {
+                excluded_paths.insert(norm_path_key(action.primary_path()));
+            }
+        }
+        plans.push(plan);
+    }
     (scan, caps, plans)
 }
 
@@ -150,10 +162,10 @@ fn run_pipeline_locked(
     let start = Instant::now();
     let probe = default_probe();
     let compressor = default_compressor();
-    let (scan, caps, plans) = plan_pipeline(target_dir, mode, cfg, opts);
-    let before = scan.snapshot;
 
     if opts.dry_run {
+        let (scan, caps, plans) = plan_pipeline(target_dir, mode, cfg, opts);
+        let before = scan.snapshot;
         let passes = plans
             .into_iter()
             .map(|p| PassReport {
@@ -186,37 +198,42 @@ fn run_pipeline_locked(
 
     match validate_max_size_gb(opts.max_size_check_gb) {
         Err(msg) => {
+            let caps = probe.capabilities(target_dir);
             return (
                 skipped_profile_report(
                     target_dir,
                     mode,
-                    scan.layout,
+                    model::TargetLayout::Empty,
                     caps,
-                    before,
+                    model::SizeSnapshot::default(),
                     start.elapsed().as_millis() as u64,
                     msg,
                 ),
                 false,
             );
         }
-        Ok(Some(threshold)) if before.unique_logical_bytes < threshold => {
-            return (
-                skipped_profile_report(
-                    target_dir,
-                    mode,
-                    scan.layout,
-                    caps,
-                    before,
-                    start.elapsed().as_millis() as u64,
-                    format!(
-                        "skipped: unique size {} B below threshold {} B",
-                        before.unique_logical_bytes, threshold
+        Ok(Some(threshold)) => {
+            let before = scanner::measure_snapshot(target_dir, probe.as_ref());
+            if before.unique_logical_bytes < threshold {
+                let caps = probe.capabilities(target_dir);
+                return (
+                    skipped_profile_report(
+                        target_dir,
+                        mode,
+                        model::TargetLayout::Empty,
+                        caps,
+                        before,
+                        start.elapsed().as_millis() as u64,
+                        format!(
+                            "skipped: unique size {} B below threshold {} B",
+                            before.unique_logical_bytes, threshold
+                        ),
                     ),
-                ),
-                false,
-            );
+                    false,
+                );
+            }
         }
-        Ok(_) => {}
+        Ok(None) => {}
     }
 
     let mut guards: Vec<ProfileLockGuard>;
@@ -226,43 +243,48 @@ fn run_pipeline_locked(
         Some((g, lp)) => {
             guards = g;
             locked_profiles = lp;
-            for p in &scan.profiles {
-                if !locked_profiles.contains(&p.profile_id) {
-                    lock_skips.push((
-                        p.profile_id.clone(),
-                        SkippedItem {
-                            path: p.dir.clone(),
-                            reason: LOCKED_BY_CARGO_REASON.to_string(),
-                        },
-                    ));
-                }
-            }
         }
         None => {
             guards = Vec::new();
             locked_profiles = HashSet::new();
-            for p in &scan.profiles {
-                match ProfileLockGuard::try_acquire(&p.dir) {
+            for (profile_id, profile_dir) in scanner::discover_profile_dirs(target_dir) {
+                match ProfileLockGuard::try_acquire(&profile_dir) {
                     Ok(Some(g)) => {
-                        locked_profiles.insert(p.profile_id.clone());
+                        locked_profiles.insert(profile_id);
                         guards.push(g);
                     }
                     Ok(None) => lock_skips.push((
-                        p.profile_id.clone(),
+                        profile_id,
                         SkippedItem {
-                            path: p.dir.clone(),
+                            path: profile_dir,
                             reason: LOCKED_BY_CARGO_REASON.to_string(),
                         },
                     )),
                     Err(e) => lock_skips.push((
-                        p.profile_id.clone(),
+                        profile_id,
                         SkippedItem {
-                            path: p.dir.clone(),
+                            path: profile_dir,
                             reason: format!("lock error: {e}"),
                         },
                     )),
                 }
             }
+        }
+    }
+
+    let (scan, caps, plans) = plan_pipeline(target_dir, mode, cfg, opts);
+    let before = scan.snapshot;
+    for p in &scan.profiles {
+        if !locked_profiles.contains(&p.profile_id)
+            && !lock_skips.iter().any(|(pid, _)| pid == &p.profile_id)
+        {
+            lock_skips.push((
+                p.profile_id.clone(),
+                SkippedItem {
+                    path: p.dir.clone(),
+                    reason: LOCKED_BY_CARGO_REASON.to_string(),
+                },
+            ));
         }
     }
 
@@ -295,7 +317,12 @@ fn run_pipeline_locked(
 
     drop(guards);
     let _ = ledger::compact_if_needed_with_worker_guard(target_dir, worker_guard);
-    let after = scanner::measure_snapshot(target_dir, probe.as_ref());
+    let total_actions: usize = pass_reports.iter().map(|r| r.actions_count).sum();
+    let after = if total_actions == 0 {
+        before
+    } else {
+        scanner::measure_snapshot(target_dir, probe.as_ref())
+    };
     let reclaimed_bytes = before.allocated_bytes.saturating_sub(after.allocated_bytes);
 
     (
@@ -536,6 +563,104 @@ mod tests {
         assert_eq!(ledger::read_last_auto_run(&target), Some(future_ts));
         for lock_name in CARGO_LOCK_FILES {
             assert!(!release_dir.join(lock_name).exists());
+        }
+    }
+
+    #[test]
+    fn plan_pipeline_slim_excludes_doomed_paths_from_compress() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        let dbg = target.join("debug");
+
+        // v2 unit so the profile layout is Mixed and legacy deps/ is slated for removal
+        let live_out = dbg
+            .join("build")
+            .join("app")
+            .join("1111111111111111")
+            .join("out");
+        let live_fp = dbg
+            .join("build")
+            .join("app")
+            .join("1111111111111111")
+            .join("fingerprint");
+        std::fs::create_dir_all(&live_out).unwrap();
+        std::fs::create_dir_all(&live_fp).unwrap();
+        std::fs::write(live_fp.join("bin-app.json"), r#"{"rustc":100}"#).unwrap();
+        std::fs::write(live_fp.join("invoked.timestamp"), b"t").unwrap();
+        let live_file = live_out.join("live.rlib");
+        std::fs::write(&live_file, vec![1u8; 100_000]).unwrap();
+
+        // Legacy v1 dir with a large file and a hardlink whose doomed path sorts before the live sibling
+        let legacy_deps = dbg.join("deps");
+        std::fs::create_dir_all(&legacy_deps).unwrap();
+        let legacy_file = legacy_deps.join("old_legacy.rlib");
+        std::fs::write(&legacy_file, vec![2u8; 100_000]).unwrap();
+        let doomed_shared = legacy_deps.join("a_shared.rlib");
+        std::fs::write(&doomed_shared, vec![3u8; 100_000]).unwrap();
+        let live_shared = live_out.join("z_shared.rlib");
+        std::fs::hard_link(&doomed_shared, &live_shared).unwrap();
+
+        // Stale incremental dir (older than grace window) with a large file vs fresh incremental dir
+        let old_mtime = SystemTime::now() - Duration::from_secs(10 * 86_400);
+        let inc_stale = dbg.join("incremental").join("demo-old");
+        let s_stale = inc_stale.join("s-100-aaa-h1");
+        std::fs::create_dir_all(&s_stale).unwrap();
+        let stale_inc_file = s_stale.join("work-products.bin");
+        let f = std::fs::File::create(&stale_inc_file).unwrap();
+        std::io::Write::write_all(&mut &f, &vec![4u8; 100_000]).unwrap();
+        f.set_modified(old_mtime).unwrap();
+
+        let inc_fresh = dbg.join("incremental").join("demo-new");
+        let s_fresh = inc_fresh.join("s-200-bbb-h2");
+        std::fs::create_dir_all(&s_fresh).unwrap();
+        std::fs::write(s_fresh.join("work-products.bin"), b"ok").unwrap();
+
+        let mut cfg = Config::default();
+        cfg.gc.stale_toolchain_grace_days = 7;
+        let opts = RunOptions {
+            dry_run: true,
+            force_legacy: true,
+            ..Default::default()
+        };
+        let (_scan, caps, plans) = plan_pipeline(&target, Mode::Slim, &cfg, &opts);
+        let gc_plan = plans.iter().find(|p| p.name == "gc").unwrap();
+        let inc_plan = plans.iter().find(|p| p.name == "incremental").unwrap();
+        let comp_plan = plans.iter().find(|p| p.name == "compress").unwrap();
+
+        assert!(
+            gc_plan
+                .actions
+                .iter()
+                .any(|a| a.primary_path() == legacy_deps.as_path()),
+            "expected legacy deps dir to be planned for deletion: {:?}",
+            gc_plan.actions
+        );
+        assert!(
+            inc_plan
+                .actions
+                .iter()
+                .any(|a| a.primary_path() == inc_stale.as_path()),
+            "expected stale incremental dir to be planned for deletion: {:?}",
+            inc_plan.actions
+        );
+
+        if caps.supports_transparent_compression {
+            let compressed: HashSet<&Path> = comp_plan
+                .actions
+                .iter()
+                .map(|a| a.primary_path())
+                .collect();
+            assert!(!compressed.contains(legacy_file.as_path()));
+            assert!(!compressed.contains(doomed_shared.as_path()));
+            assert!(!compressed.contains(stale_inc_file.as_path()));
+            assert!(
+                compressed.contains(live_file.as_path()),
+                "surviving file should be planned for compress: {compressed:?}"
+            );
+            assert!(
+                compressed.contains(live_shared.as_path()),
+                "surviving hardlink sibling should not be blocked by doomed path: {compressed:?}"
+            );
         }
     }
 }
